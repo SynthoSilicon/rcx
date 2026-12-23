@@ -34,6 +34,19 @@ namespace rcx
         // nothing to gain.
         constexpr std::size_t kMostNamed = 16384;
 
+        template <class Each>
+        void in_parallel(std::size_t count, const Each &each)
+        {
+            // Isolated: while it waits, this thread must not start another
+            // task that wants the session's lock.
+            oneapi::tbb::this_task_arena::isolate([&] {
+                oneapi::tbb::parallel_for(oneapi::tbb::blocked_range<std::size_t>(0, count, 64), [&](const auto &range) {
+                    for (std::size_t i = range.begin(); i != range.end(); ++i)
+                        each(i);
+                });
+            });
+        }
+
         // What one net's network should be.
         struct Wanted
         {
@@ -95,9 +108,11 @@ namespace rcx
             // Adds the nets that `test` is true for.
             void find(std::vector<Index> &nets, const auto &test) const
             {
-                for (Index net = 0; net + 1 < starts_.size(); ++net)
-                    if (test(packed(net)) && !changed_.contains(net))
-                        nets.push_back(net);
+                std::vector<char> found(starts_.size() - 1);
+                in_parallel(found.size(), [&](std::size_t net) { found[net] = test(packed(Index(net))) && !changed_.contains(Index(net)); });
+                for (std::size_t net = 0; net < found.size(); ++net)
+                    if (found[net])
+                        nets.push_back(Index(net));
                 for (const auto &[net, pieces] : changed_)
                     if (test(pieces))
                         nets.push_back(net);
@@ -601,19 +616,6 @@ namespace rcx
                 return saved.metal->pieces(wire_spans(found.terminals, saved.wires));
             }
 
-            template <class Each>
-            static void in_parallel(std::size_t count, const Each &each)
-            {
-                // Isolated: while it waits, this thread must not start another
-                // task that wants the session's lock.
-                oneapi::tbb::this_task_arena::isolate([&] {
-                    oneapi::tbb::parallel_for(oneapi::tbb::blocked_range<std::size_t>(0, count, 64), [&](const auto &range) {
-                        for (std::size_t i = range.begin(); i != range.end(); ++i)
-                            each(i);
-                    });
-                });
-            }
-
             // Brings the nearby metal up to date, and adds the nets whose
             // capacitance it changes.
             void update_metal(Changes &changes)
@@ -793,9 +795,22 @@ namespace rcx
                     remove.push_back(edit.id);
                     forget(edit.net, edit.id);
                 }
-            if (!remove.empty())
-                if (const auto deleted = view.delete_net_parasitics_batch(remove); !deleted)
+            // The connectivity follows the change log only when asked, or as
+            // the view ends. Left behind by more than the log holds, it's
+            // built again, and then the next update has to start again.
+            auto keep_up = [&, last = view.root().change_log().end_sequence()]() mutable {
+                if (const std::uint64_t end = view.root().change_log().end_sequence(); end - last >= kMostNamed)
+                {
+                    (void)view.connectivity(estimate.design);
+                    last = end;
+                }
+            };
+            for (std::span<const le::NetParasiticsId> rest = remove; !rest.empty(); rest = rest.subspan(std::min(rest.size(), kMostNamed)))
+            {
+                if (const auto deleted = view.delete_net_parasitics_batch(rest.first(std::min(rest.size(), kMostNamed))); !deleted)
                     return std::unexpected(deleted.error());
+                keep_up();
+            }
 
             std::vector<Index> nets;
             std::vector<le::NetParasiticsData> create;
@@ -811,6 +826,7 @@ namespace rcx
                 }
                 if (const auto updated = view.update_net_parasitics(edit.id, changes_to(*edit.data)); !updated)
                     return std::unexpected(updated.error());
+                keep_up();
             }
             if (create.size() > kMostNamed)
             {

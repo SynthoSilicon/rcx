@@ -195,6 +195,14 @@ TEST(NearbyMetal, SharesOfFixedMetal)
     set([](FixedMetal &fixed) { fixed.add(2, le::Rect{{-9000, -9000}, {99000, 0}}); });
     EXPECT_DOUBLE_EQ(metal.covered(2, here), 0.08);
     EXPECT_DOUBLE_EQ(metal.beside(2, here), 0.17);
+    // Next to no room: a wire takes up a third of a tenth, not two thirds of
+    // the twentieth that's left.
+    NearbyMetal tight = make_metal();
+    FixedMetal most(tight);
+    most.add(2, le::Rect{{0, 0}, {5700, 60000}});
+    tight.set_fixed(most);
+    fill(tight, {wire(6000)});
+    EXPECT_DOUBLE_EQ(tight.beside(2, here), 0.33);
 }
 
 TEST(NearbyMetal, StrapsAllOverALayer)
@@ -448,6 +456,47 @@ TEST(NearbyMetal, AnUpdateFollowsThePowerGrid)
     EXPECT_NEAR(row.femtofarads(), alone + 9.0 * 0.1, 1e-9);
 }
 
+TEST(NearbyMetal, AnUpdateFollowsSpecialWires)
+{
+    // Wires, as read_def makes them: over the whole net on M4, 6 um wide, or
+    // two of the layer's own 0.1 um.
+    Row row;
+    ok(estimate(row.ctx, row.options));
+    const double alone = row.femtofarads();
+    le::RouteId route = ok(row.session.write("edit").create_route({.layout = row.layout, .name = "VDD"}));
+    const auto draw = [&](std::vector<le::WireSegment> segments, bool special) {
+        le::WireData data{.route = route, .layer = row.layers.at("M4"), .is_special = special};
+        data.segments = segments;
+        data.widths = std::vector<std::int64_t>{6000};
+        return ok(row.session.write("edit").create_wire(std::move(data)));
+    };
+    const le::WireId wide = draw({{.x = 0, .y = 3000, .length = 12000, .vertical = false, .width_index = 1}}, true);
+    EXPECT_EQ(row.updated().updated, 1u);
+    EXPECT_NEAR(row.femtofarads(), alone + 9.0 * 0.1, 1e-9);
+    ok(row.session.write("edit").update_wire(wide, {.layer = row.layers.at("M2")}));
+    EXPECT_EQ(row.updated().updated, 1u);
+    EXPECT_NEAR(row.femtofarads(), alone + 9.0 * 0.05, 1e-9);
+    ok(row.session.write("edit").delete_wire(wide));
+    EXPECT_EQ(row.updated().updated, 1u);
+    EXPECT_NEAR(row.femtofarads(), alone, 1e-9);
+
+    // Two of the 60 that would cover a cell. A net's own routing isn't fixed.
+    const le::WireId thin = draw({{.x = 0, .y = 2000, .length = 12000, .vertical = false}, {.x = 0, .y = 3000, .length = 12000, .vertical = false}}, true);
+    EXPECT_EQ(row.updated().updated, 1u);
+    EXPECT_NEAR(row.femtofarads(), alone + 9.0 * 0.03 * 0.1, 1e-9);
+    ok(row.session.write("edit").update_wire(thin, {.is_special = false}));
+    EXPECT_EQ(row.updated().updated, 1u);
+    EXPECT_NEAR(row.femtofarads(), alone, 1e-9);
+    draw({{.x = 0, .y = 3000, .length = 12000, .vertical = false, .width_index = 1}}, false);
+    EXPECT_EQ(row.updated().nets, 0u);
+    // All of a layer's at once, by deleting the Route they are on.
+    draw({{.x = 0, .y = 3000, .length = 12000, .vertical = false, .width_index = 1}}, true);
+    EXPECT_EQ(row.updated().updated, 1u);
+    ok(row.session.write("edit").delete_route(route));
+    EXPECT_EQ(row.updated().updated, 1u);
+    EXPECT_NEAR(row.femtofarads(), alone, 1e-9);
+}
+
 TEST(NearbyMetal, AnUpdateFollowsOtherNets)
 {
     // 20 more nets of 9 um in the same place, then away from it.
@@ -609,6 +658,21 @@ TEST(NearbyMetal, OfABlock)
     EXPECT_FALSE(row.updated().full);
     EXPECT_NEAR(row.femtofarads(), alone + 9.0 * 0.1, 1e-9);
     ok(row.session.write("edit").update_shape(strap, {.rects = std::vector<le::Rect>{{{0, 0}, {3000, 12000}}}}));
+    row.updated();
+    EXPECT_NEAR(row.femtofarads(), alone + 9.0 * 0.05, 1e-9);
+    // The same as a polygon, then as a wire.
+    ok(row.session.write("edit").update_shape(strap, {.polygons = std::vector<le::Polygon>{{.points = {{0, 0}, {3000, 0}, {3000, 12000}, {0, 12000}}}},
+                                                      .rects = std::vector<le::Rect>{}}));
+    row.updated();
+    EXPECT_NEAR(row.femtofarads(), alone + 9.0 * 0.05, 1e-9);
+    {
+        le::WriteView view = row.session.write("edit");
+        le::WireData wire{.route = view.root().get_shape(strap)->route(), .layer = row.layers.at("M4"), .is_special = true};
+        wire.segments = std::vector<le::WireSegment>{{.x = 1500, .y = 0, .length = 12000, .vertical = true, .width_index = 1}};
+        wire.widths = std::vector<std::int64_t>{3000};
+        ok(view.create_wire(std::move(wire)));
+        ok(view.delete_shape(strap));
+    }
     row.updated();
     EXPECT_NEAR(row.femtofarads(), alone + 9.0 * 0.05, 1e-9);
     row.move("u", {30000, 30000});

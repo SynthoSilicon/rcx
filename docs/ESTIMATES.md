@@ -137,18 +137,33 @@ After scaling, a net's capacitance is off by 10 to 11% on average above 20 fF,
 A model does better than one factor for all layers, and does it for designs it
 wasn't made from. Here each layer's and via's R and C were fitted to the routed
 nets of other designs and their SPEF: aes and dynamic_node at 45 nm, and aes at
-130 nm. The LEFs are as they come.
+130 nm. The last column's model also says what [nearby metal](#nearby-metal)
+adds. The LEFs are as they come.
 
-| Design | Nets | No RC | From the LEF | With a model |
-|---|---|---|---|---|
-| 45 nm gcd | 711 | 24.7 | 12.7 | 2.1 |
-| 45 nm ibex | 15,379 | 152.6 | 97.1 | 24.1 |
-| 130 nm spi | 198 | 45.5 | 10.6 | 14.9 |
-| 130 nm gcd | 550 | 171.6 | 63.5 | 18.0 |
-| 130 nm riscv32i | 10,967 | 521.5 | 230.7 | 16.3 |
+| Design | Nets | No RC | From the LEF | With a model | And nearby metal |
+|---|---|---|---|---|---|
+| 45 nm gcd | 711 | 24.7 | 12.7 | 2.1 | 1.1 |
+| 45 nm ibex | 15,379 | 152.6 | 97.1 | 24.1 | 16.8 |
+| 130 nm spi | 198 | 45.5 | 10.6 | 14.9 | 10.2 |
+| 130 nm gcd | 550 | 171.6 | 63.5 | 18.0 | 10.4 |
+| 130 nm riscv32i | 10,967 | 521.5 | 230.7 | 16.3 | 17.1 |
 
-These designs have the same router, extractor and kind of power grid as those
-the models were made from. Expect less from a model used elsewhere.
+How far a net's capacitance is from the SPEF's, on average, for nets with more
+than 30 um of wire (5 um at 7 nm, the ASAP7 process), again in designs or with a
+power grid that the models weren't made from:
+
+| Design | One number for each layer | And nearby metal |
+|---|---|---|
+| 45 nm ibex | 11% | 9% |
+| 130 nm gcd | 25% | 15% |
+| 130 nm riscv32i | 18% | 14% |
+| 7 nm aes, a power grid left out of the fit | 11 to 12% | 9 to 10% |
+| 7 nm uart, fitted to aes, four power grids | 22 to 33% | 9 to 13% |
+
+Shorter nets are 12 to 21% off with nearby metal; the wires matter less there.
+
+These designs have the same router and extractor as those the models were made
+from. Expect less from a model used elsewhere.
 
 ## Updating
 
@@ -173,8 +188,11 @@ a wire that came, went or moved, if a share changed by enough to round
 differently.
 
 On a design of a million cells, on a desktop PC, the first estimate takes about
-2 seconds and 2 GB, and an update after moving one cell well under a
-millisecond.
+3 seconds and 2 GB, and an update after moving one cell well under a
+millisecond. With a model that depends on nearby metal the first estimate is no
+slower, but updates are: after moving one cell by up to 20 um, about 270 nets
+are looked at in 3 milliseconds, and after moving 1,000 cells, 230,000 nets in
+0.8 seconds.
 
 A net whose RC comes out the same isn't written, so a timer listening for
 changes times only what changed.

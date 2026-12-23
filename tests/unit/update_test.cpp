@@ -728,6 +728,67 @@ TEST(Update, MoreChangesThanTheLogHolds)
     EXPECT_NEAR(row.wire_um(row.bd), 29.0, 1e-9);
 }
 
+TEST(Update, MoreNetworksChangeThanTheLogHolds)
+{
+    // A chain of cells. Writing every net's RC mustn't make the next update,
+    // of one cell's two nets, start again.
+    constexpr int kCells = int(le::ChangeLog::kCapacity) + 10;
+    Chip chip;
+    std::vector<le::PlacementId> places;
+    {
+        le::WriteView view = chip.session.write();
+        le::Root &root = view.unrecorded_root();
+        le::NetId in = root.create_net({.schematic = chip.schematic, .name = "n"});
+        for (int i = 0; i < kCells; ++i)
+        {
+            const std::string name = std::to_string(i);
+            const le::InstanceId cell = root.create_instance({.schematic = chip.schematic, .name = "u" + name, .reference_design = chip.inv});
+            const le::NetId out = root.create_net({.schematic = chip.schematic, .name = "n" + name});
+            root.create_pin({.instance = cell, .name = "A", .net = in});
+            root.create_pin({.instance = cell, .name = "Y", .net = out});
+            in = out;
+            places.push_back(root.create_placement({.layout = chip.layout,
+                                                    .name = "u" + name,
+                                                    .reference_design = chip.inv,
+                                                    .instance = cell,
+                                                    .placement_status = le::PlacementStatus::PLACED,
+                                                    .location = le::Point{(i % 256) * 2000, (i / 256) * 2000}}));
+        }
+    }
+    const auto move_one = [&](int cell) {
+        ok(chip.session.write("move").update_placement(places[std::size_t(cell)], {.location = le::Point{1000, 1000}}));
+        const Report report = ok(update(chip.ctx)).front();
+        EXPECT_FALSE(report.full);
+        EXPECT_EQ(report.nets, 2u);
+    };
+    Model model = dense_model("m");
+    for (ModelLayer &layer : model.layers)
+        layer.beside_femtofarads = layer.above_femtofarads = layer.below_femtofarads = 0.0;
+    chip.set(model);
+    EXPECT_EQ(ok(estimate(chip.ctx, {.model = "m"})).created, std::size_t(kCells - 1));
+    move_one(1000);
+    for (ModelLayer &layer : model.layers)
+        layer.femtofarads *= 2.0;
+    chip.set(model);
+    EXPECT_EQ(ok(update(chip.ctx)).front().updated, std::size_t(kCells - 1));
+    move_one(2000);
+    // And deleting them.
+    for (const auto status : {le::PlacementStatus::UNPLACED, le::PlacementStatus::PLACED})
+    {
+        {
+            le::WriteView view = chip.session.write("edit");
+            for (const le::PlacementId id : places)
+                ok(view.update_placement(id, {.placement_status = status}));
+        }
+        const Report report = ok(update(chip.ctx)).front();
+        EXPECT_EQ(status == le::PlacementStatus::PLACED ? report.created : report.deleted, std::size_t(kCells - 1));
+        if (status == le::PlacementStatus::PLACED)
+            move_one(3000);
+        else
+            EXPECT_FALSE(ok(update(chip.ctx)).front().full);
+    }
+}
+
 TEST(Update, MoreNetlistChangesThanTheConnectivityKeeps)
 {
     // Fewer changes than the change log holds, each to several nets and pins.
