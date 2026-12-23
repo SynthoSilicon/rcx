@@ -29,8 +29,11 @@ namespace rcx
         std::vector<std::uint32_t> res_a, res_b;
         std::vector<double> ohms;
         /// @brief Nodes with capacitance to ground, rising.
-        std::vector<std::uint32_t> cap_nodes;
-        std::vector<double> farads;
+        std::vector<std::uint32_t> ground_nodes;
+        std::vector<double> ground_farads;
+        /// @brief Nodes with capacitance to other signals' wires, rising.
+        std::vector<std::uint32_t> coupling_nodes;
+        std::vector<double> coupling_farads;
         /// @brief The length of its wires, in dbu.
         std::int64_t length = 0;
     };

@@ -26,9 +26,11 @@ namespace
     // Per session, never in statics.
     struct Buffers
     {
-        // The model that an rcx_model block is making.
+        // The model that an rcx_model block is making, and whether an
+        // rcx_corner block is filling in the last of its corners.
         std::optional<rcx::Model> model;
         std::optional<Units> units;
+        bool in_corner = false;
 
         std::string result;     // what the command returns
         std::string last_error; // why it failed
@@ -43,8 +45,9 @@ namespace
         return 1;
     }
 
-    // Adds to the model of the block this is called in. `add` gets the model
-    // and its units, and says what's wrong.
+    // Adds to the model of the block this is called in. `add` gets the model,
+    // its units and the corner whose block it is, if any, and says what's
+    // wrong.
     int add_to_model(auto add)
     {
         le::ext::ExtensionContext ctx = context();
@@ -53,8 +56,16 @@ namespace
             return fail(ctx, "only works in an rcx_model block");
         if (!buffers.units)
             return fail(ctx, "comes after rcx_units, which gives the units");
-        const std::expected<void, std::string> added = add(*buffers.model, *buffers.units);
+        const std::expected<void, std::string> added = add(*buffers.model, *buffers.units, buffers.in_corner ? &buffers.model->corners.back() : nullptr);
         return added ? 0 : fail(ctx, added.error());
+    }
+
+    // Takes a value that the proc has checked is a number, or empty for one
+    // that was left out, which stays as it is.
+    void take(double &value, const char *text, double unit)
+    {
+        if (*text)
+            value = std::strtod(text, nullptr) * unit;
     }
 
     // Numbers separated by spaces, which the proc has checked: infinite ones
@@ -173,8 +184,8 @@ int rcx_report_layers_cmd(const char *model, const char *model_corner, const cha
     const auto added = [&](const auto &beside, const auto &above, const auto &below) {
         return metal ? std::format(" {:>10} {:>10} {:>10}", beside, above, below) : std::string{};
     };
-    std::string text = std::format("{:<12} {:<10} {:>10} {:>12} {:>12}{} {:>10} {:>10}  {}\n", "Layer", "Direction", "Width um", "Ohm/um", "fF/um",
-                                   added("+ beside", "+ above", "+ below"), "Via ohm", "Via fF", "Branches");
+    std::string text = std::format("{:<12} {:<10} {:>10} {:>12} {:>13} {:>15}{} {:>10} {:>10}  {}\n", "Layer", "Direction", "Width um", "Ohm/um",
+                                   "Ground fF/um", "Coupling fF/um", added("+ beside", "+ above", "+ below"), "Via ohm", "Via fF", "Branches");
     for (std::size_t i = 0; i < wires->layers.size(); ++i)
     {
         const rcx::WireLayer &layer = wires->layers[i];
@@ -191,8 +202,9 @@ int rcx_report_layers_cmd(const char *model, const char *model_corner, const cha
         const char *direction = layer.direction == le::RoutingDirection::H ? "horizontal" : layer.direction == le::RoutingDirection::V ? "vertical" : "-";
         const bool top = i >= wires->via_ohms.size();
         const auto shown = [](double farads) { return std::format("{:.4g}", farads * 1e15); };
-        text += std::format("{:<12} {:<10} {:>10.4g} {:>12.4g} {:>12.4g}{} {:>10} {:>10}  {}\n", layer.name, direction, layer.width_um, layer.ohms,
-                            layer.farads * 1e15, added(shown(layer.farads_beside), shown(layer.farads_above), shown(layer.farads_below)),
+        text += std::format("{:<12} {:<10} {:>10.4g} {:>12.4g} {:>13} {:>15}{} {:>10} {:>10}  {}\n", layer.name, direction, layer.width_um, layer.ohms,
+                            shown(layer.ground_farads), shown(layer.coupling_farads),
+                            added(shown(layer.farads_beside), shown(layer.farads_above), shown(layer.farads_below)),
                             top ? "-" : std::format("{:.4g}", wires->via_ohms[i]),
                             top ? "-" : std::format("{:.4g}", wires->via_farads[i] * 1e15), branches);
     }
@@ -210,6 +222,7 @@ int rcx_begin_model_cmd(const char *name)
         return fail(ctx, "a model needs a name");
     buffers.model = rcx::Model{.name = name, .layers = {}, .vias = {}, .corners = {}};
     buffers.units.reset();
+    buffers.in_corner = false;
     return 0;
 }
 
@@ -234,32 +247,59 @@ int rcx_model_units_cmd(const char *length, const char *resistance, const char *
     return 0;
 }
 
-int rcx_model_layer_cmd(const char *name, double width, double resistance, double capacitance, double beside, double above, double below)
+int rcx_model_layer_cmd(const char *name, const char *width, const char *resistance, const char *ground, const char *coupling, const char *beside,
+                        const char *above, const char *below)
 {
-    return add_to_model([&](rcx::Model &model, const Units &units) {
+    return add_to_model([&](rcx::Model &model, const Units &units, rcx::ModelCorner *corner) {
+        rcx::ModelLayer layer;
+        if (corner)
+            layer = rcx::layer_at(model, corner, name).value_or(layer);
+        layer.name = name;
+        take(layer.width_um, width, units.um);
+        take(layer.ohms, resistance, units.ohms / units.um);
         const double femtofarads = units.femtofarads / units.um;
-        return rcx::add_layer(model, {.name = name,
-                                      .width_um = width * units.um,
-                                      .ohms = resistance * units.ohms / units.um,
-                                      .femtofarads = capacitance * femtofarads,
-                                      .beside_femtofarads = beside * femtofarads,
-                                      .above_femtofarads = above * femtofarads,
-                                      .below_femtofarads = below * femtofarads});
+        take(layer.ground_femtofarads, ground, femtofarads);
+        take(layer.coupling_femtofarads, coupling, femtofarads);
+        take(layer.beside_femtofarads, beside, femtofarads);
+        take(layer.above_femtofarads, above, femtofarads);
+        take(layer.below_femtofarads, below, femtofarads);
+        return corner ? rcx::add_layer(model, *corner, std::move(layer)) : rcx::add_layer(model, std::move(layer));
     });
 }
 
-int rcx_model_via_cmd(const char *name, double resistance, double capacitance)
+int rcx_model_via_cmd(const char *name, const char *resistance, const char *capacitance)
 {
-    return add_to_model([&](rcx::Model &model, const Units &units) {
-        return rcx::add_via(model, {.name = name, .ohms = resistance * units.ohms, .femtofarads = capacitance * units.femtofarads});
+    return add_to_model([&](rcx::Model &model, const Units &units, rcx::ModelCorner *corner) {
+        rcx::ModelVia via;
+        if (corner)
+            via = rcx::via_at(model, corner, name).value_or(via);
+        via.name = name;
+        take(via.ohms, resistance, units.ohms);
+        take(via.femtofarads, capacitance, units.femtofarads);
+        return corner ? rcx::add_via(model, *corner, std::move(via)) : rcx::add_via(model, std::move(via));
     });
 }
 
-int rcx_model_corner_cmd(const char *name, double resistance_scale, double capacitance_scale)
+int rcx_begin_corner_cmd(const char *name, double resistance_scale, double capacitance_scale)
 {
-    return add_to_model([&](rcx::Model &model, const Units &) {
+    const int status = add_to_model([&](rcx::Model &model, const Units &, const rcx::ModelCorner *corner) -> std::expected<void, std::string> {
+        if (corner)
+            return std::unexpected(std::format("is inside the block of corner {}", corner->name));
         return rcx::add_corner(model, {.name = name, .resistance_scale = resistance_scale, .capacitance_scale = capacitance_scale});
     });
+    if (status == 0)
+        context().data<Buffers>().in_corner = true;
+    return status;
+}
+
+int rcx_in_corner_cmd() { return context().data<Buffers>().in_corner; }
+
+int rcx_end_corner_cmd(int keep)
+{
+    Buffers &buffers = context().data<Buffers>();
+    if (std::exchange(buffers.in_corner, false) && !keep)
+        buffers.model->corners.pop_back();
+    return 0;
 }
 
 int rcx_end_model_cmd(int keep)

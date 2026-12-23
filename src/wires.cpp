@@ -57,16 +57,15 @@ namespace rcx
             if (!name)
                 return std::unexpected(name.error());
             const ModelCorner *corner = find(model.corners, *name);
-            const double r = corner ? corner->resistance_scale : 1.0, c = (corner ? corner->capacitance_scale : 1.0) * kFemtofarad;
             const std::uint32_t top = std::max(wires.pairs.back().horizontal, wires.pairs.back().vertical);
             for (std::uint32_t i = 0; i < wires.layers.size(); ++i)
             {
                 WireLayer &wire = wires.layers[i];
-                const ModelLayer *layer = find(model.layers, wire.name);
+                const std::optional<ModelLayer> layer = layer_at(model, corner, wire.name);
                 const bool used = std::ranges::any_of(wires.pairs, [&](const LayerPair &pair) { return pair.horizontal == i || pair.vertical == i; });
                 if (used && !layer)
                     return std::unexpected(std::format("model {} has no layer {}, which wires go on", model.name, wire.name));
-                wire.ohms = wire.farads = 0.0;
+                wire.ohms = wire.ground_farads = wire.coupling_farads = 0.0;
                 if (!layer)
                     continue;
                 // Another process has other widths, and maybe the same names.
@@ -74,24 +73,25 @@ namespace rcx
                     return std::unexpected(std::format("model {} is for wires {:g} um wide on layer {}, and the LEF's are {:g} um", model.name,
                                                        layer->width_um, wire.name, wire.width_um));
                 wire.width_um = layer->width_um;
-                wire.ohms = layer->ohms * r;
-                wire.farads = layer->femtofarads * c;
-                wire.farads_beside = layer->beside_femtofarads * c;
-                wire.farads_above = layer->above_femtofarads * c;
-                wire.farads_below = layer->below_femtofarads * c;
+                wire.ohms = layer->ohms;
+                wire.ground_farads = layer->ground_femtofarads * kFemtofarad;
+                wire.coupling_farads = layer->coupling_femtofarads * kFemtofarad;
+                wire.farads_beside = layer->beside_femtofarads * kFemtofarad;
+                wire.farads_above = layer->above_femtofarads * kFemtofarad;
+                wire.farads_below = layer->below_femtofarads * kFemtofarad;
             }
             for (std::uint32_t i = 0; i < cuts.size(); ++i)
             {
                 wires.via_ohms[i] = wires.via_farads[i] = 0.0;
                 for (const std::string &name : cuts[i])
                 {
-                    const ModelVia *via = find(model.vias, name);
+                    const std::optional<ModelVia> via = via_at(model, corner, name);
                     if (!via && i < top)
                         return std::unexpected(std::format("model {} has no via {}, which wires need", model.name, name));
                     if (!via)
                         continue;
-                    wires.via_ohms[i] += via->ohms * r;
-                    wires.via_farads[i] += via->femtofarads * c;
+                    wires.via_ohms[i] += via->ohms;
+                    wires.via_farads[i] += via->femtofarads * kFemtofarad;
                 }
             }
             return {};
@@ -125,7 +125,7 @@ namespace rcx
                 add("WIDTH", "-width");
             if (layer.ohms <= 0.0 && layer.width_um > 0.0)
                 add("RESISTANCE RPERSQ", "-resistance, in ohms per square");
-            if (layer.farads <= 0.0 && layer.width_um > 0.0)
+            if (layer.ground_farads <= 0.0 && layer.width_um > 0.0)
                 add("CAPACITANCE CPERSQDIST or EDGECAPACITANCE", "-capacitance, in pF per square micron, or -edge_cap, in pF per micron");
             if (!missing.empty())
                 return std::unexpected(std::format("layer {} has no {}: the LEF doesn't give it", layer.name, missing));
@@ -199,8 +199,8 @@ namespace rcx
                 // Both edges. A wire's two ends are left out: they meet a via
                 // or another wire, and would make the total depend on how many
                 // segments it's split into.
-                wire.farads = layer.cap_multiplier.value_or(1.0) *
-                              (layer.capacitance.value_or(0.0) * wire.width_um + 2.0 * layer.edge_cap.value_or(0.0)) * kPicofarad;
+                wire.ground_farads = layer.cap_multiplier.value_or(1.0) *
+                                     (layer.capacitance.value_or(0.0) * wire.width_um + 2.0 * layer.edge_cap.value_or(0.0)) * kPicofarad;
             }
             wires.layers.push_back(std::move(wire));
         }

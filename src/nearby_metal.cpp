@@ -166,9 +166,15 @@ namespace rcx
         const std::size_t at = cell / std::size_t(cells_per_layer());
         const Layer &layer = layers_[at];
         const double length = double(lengths_[cell]) / area(cell), fixed = fixed_area_[cell];
-        const auto steps = [](double share) { return std::uint8_t(std::lround(std::clamp(share, 0.0, 1.0) * kSteps)); };
-        const std::uint8_t beside = steps((length * layer.pitch + fixed_tracks_[cell]) / std::max(1.0 - fixed, kLeastFree));
-        const std::uint8_t covered = steps(length * layer.width + fixed);
+        // The two parts keep their proportion where together they are over 1.
+        const auto steps = [](double signals, double power) -> Steps {
+            const double sum = signals + power;
+            const std::uint8_t all = std::uint8_t(std::lround(std::clamp(sum, 0.0, 1.0) * kSteps));
+            return {.all = all, .power = sum > 0.0 ? std::uint8_t(std::lround(all * (power / sum))) : std::uint8_t(0)};
+        };
+        const double free = std::max(1.0 - fixed, kLeastFree);
+        const Steps beside = steps(length * layer.pitch / free, fixed_tracks_[cell] / free);
+        const Steps covered = steps(length * layer.width, fixed);
         if (started_)
         {
             const std::uint32_t next = std::uint32_t(cells_per_layer());
@@ -196,35 +202,45 @@ namespace rcx
         return !changed_cells_.empty() && std::ranges::any_of(pieces, [&](const Piece &piece) { return changed_[piece.cell]; });
     }
 
-    double NearbyMetal::beside(std::uint32_t layer, le::Point at) const
+    NearbyMetal::Share NearbyMetal::share(const std::vector<Steps> &steps, std::uint32_t layer, le::Point at) const
     {
         const std::size_t in = slot(layer);
-        return in < layers_.size() ? double(beside_[cell(in, column(at.x), row(at.y))]) / kSteps : 0.0;
+        if (in == layers_.size())
+            return {};
+        const Steps here = steps[cell(in, column(at.x), row(at.y))];
+        return {.all = double(here.all) / kSteps, .power = double(here.power) / kSteps};
     }
 
-    double NearbyMetal::covered(std::uint32_t layer, le::Point at) const
-    {
-        const std::size_t in = slot(layer);
-        return in < layers_.size() ? double(covered_[cell(in, column(at.x), row(at.y))]) / kSteps : 0.0;
-    }
+    NearbyMetal::Share NearbyMetal::beside(std::uint32_t layer, le::Point at) const { return share(beside_, layer, at); }
+    NearbyMetal::Share NearbyMetal::covered(std::uint32_t layer, le::Point at) const { return share(covered_, layer, at); }
 
-    double NearbyMetal::farads(const Span &span) const
+    NearbyMetal::Added NearbyMetal::added(const Span &span) const
     {
         const std::size_t at = slot(span.layer);
         if (at == layers_.size())
-            return 0.0;
+            return {};
         // Whole numbers, so that a wire gives the same from either end.
-        std::int64_t beside = 0, above = 0, below = 0;
+        struct Sum
+        {
+            std::int64_t signals = 0, power = 0;
+            void add(std::int64_t length, Steps steps)
+            {
+                signals += length * (steps.all - steps.power);
+                power += length * steps.power;
+            }
+        };
+        Sum beside, above, below;
         const std::uint32_t next = std::uint32_t(cells_per_layer()), base = std::uint32_t(at) * next;
         walk(span, [&](std::uint32_t cell, std::int64_t length) {
-            beside += length * beside_[base + cell];
+            beside.add(length, beside_[base + cell]);
             if (at + 1 < layers_.size())
-                above += length * covered_[base + next + cell];
+                above.add(length, covered_[base + next + cell]);
             if (at > 0)
-                below += length * covered_[base - next + cell];
+                below.add(length, covered_[base - next + cell]);
         });
         const Layer &layer = layers_[at];
-        return double(beside) * layer.beside + double(above) * layer.above + double(below) * layer.below;
+        return {.ground = double(beside.power) * layer.beside + double(above.power) * layer.above + double(below.power) * layer.below,
+                .coupling = double(beside.signals) * layer.beside + double(above.signals) * layer.above + double(below.signals) * layer.below};
     }
 
     FixedMetal::FixedMetal(const NearbyMetal &grid)

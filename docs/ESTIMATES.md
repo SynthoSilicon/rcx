@@ -34,21 +34,26 @@ cells to the netlist.
 
    Wires longer than 50 um are split, so that delay along them is right.
 
-All the capacitance is to ground. The corner's `resistance_scale` and
-`capacitance_scale` are left for the reader to apply, as with SPEF.
+The LEF's capacitance is all to ground. A model gives a wire's capacitance to
+ground and its coupling to other signals' wires apart, and they stay apart in
+the network: the coupling is in its coupling capacitances (`cc_farads`), without
+the nets it is to (`cc_other`), since nothing is routed yet. A timer can then
+scale it, as `sta` does with its `coupling_cap_factor`. The corner's
+`resistance_scale`, `capacitance_scale` and `coupling_scale` are left for the
+reader to apply, as with SPEF.
 
 `rcx_report_layers` prints them, here from an LEF (a model that depends on nearby
 metal has three more columns):
 
 ```
-Layer        Direction    Width um       Ohm/um        fF/um    Via ohm     Via fF  Branches
-Metal1       horizontal       0.16       0.8438      0.06878         20          0  none
-Metal2       vertical          0.2        0.515      0.09302         20          0  0 to 15 um
-Metal3       horizontal        0.2        0.515        0.092         20          0  0 to 15 um
-Metal4       vertical          0.2        0.515      0.09179         20          0  from 15 um
-Metal5       horizontal        0.2        0.515      0.08883          4          0  from 15 um
-TopMetal1    vertical         1.64       0.0128       0.1108        2.2          0  none
-TopMetal2    horizontal          2      0.00725      0.09006          -          -  none
+Layer        Direction    Width um       Ohm/um  Ground fF/um  Coupling fF/um    Via ohm     Via fF  Branches
+Metal1       horizontal       0.16       0.8438       0.06878               0         20          0  none
+Metal2       vertical          0.2        0.515       0.09302               0         20          0  0 to 15 um
+Metal3       horizontal        0.2        0.515         0.092               0         20          0  0 to 15 um
+Metal4       vertical          0.2        0.515       0.09179               0         20          0  from 15 um
+Metal5       horizontal        0.2        0.515       0.08883               0          4          0  from 15 um
+TopMetal1    vertical         1.64       0.0128        0.1108               0        2.2          0  none
+TopMetal2    horizontal          2      0.00725       0.09006               0          -          -  none
 ```
 
 Look through it first: one wrong value in the LEF, such as a layer with a tenth
@@ -67,7 +72,9 @@ would have over 2 million cells. In each it works out, to the nearest 1%:
 - **the share of the layer covered**, by those wires and the power grid.
 
 A wire gets the capacitance for the tracks in use on its own layer, and for
-the metal on the layers above and below, cell by cell along its length.
+the metal on the layers above and below, cell by cell along its length. What
+the other nets' wires add is coupling, and what the power grid adds is to
+ground.
 
 The power grid is the layout's special wiring (DEF `SPECIALNETS`), and that of
 placed blocks with a layout of their own. If it isn't drawn yet, give each
@@ -109,7 +116,7 @@ with SPEF before relying on the numbers. Correct a constant difference with the
 corner's scales, or give each layer its own values with a model:
 
 ```tcl
-update_rc_corner rc_corner:rcx -capacitance_scale 1.8
+update_rc_corner rc_corner:rcx -capacitance_scale 1.8   ;# with a model, -coupling_scale too
 ```
 
 Eight open designs, placed and routed with OpenROAD and timed with `sta`: how
@@ -207,9 +214,10 @@ RC corners and parasitics aren't saved by `write_db`, nor are models. After
 
 ## What it leaves out
 
-- Coupling between nets, and so crosstalk.
-- What is near a wire, unless a model says what it adds: with the LEF's values
-  a layer's capacitance is one number for all surroundings.
+- Which nets couple with which, and so crosstalk. With a model, how much of a
+  net's capacitance is coupling is there.
+- What is near a wire, unless a model says what it adds: otherwise a layer's
+  capacitance is one number for all surroundings.
 - Metal fill.
 - Congestion: a router may detour or use other layers.
 - Wider wires and spacing rules on chosen nets.

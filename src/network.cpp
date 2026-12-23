@@ -29,6 +29,12 @@ namespace rcx
             std::int64_t length = 0;
         };
 
+        // A node's capacitances, in farads.
+        struct Load
+        {
+            double ground = 0.0, coupling = 0.0;
+        };
+
         class Builder
         {
         public:
@@ -55,12 +61,19 @@ namespace rcx
                 make_nodes();
                 for (const Wire &wire : wires_out_)
                     add_wire(wire);
-                for (std::uint32_t node = 0; node < farads_.size(); ++node)
-                    if (farads_[node] > 0.0)
+                for (std::uint32_t node = 0; node < loads_.size(); ++node)
+                {
+                    if (loads_[node].ground > 0.0)
                     {
-                        out_.cap_nodes.push_back(node);
-                        out_.farads.push_back(farads_[node]);
+                        out_.ground_nodes.push_back(node);
+                        out_.ground_farads.push_back(loads_[node].ground);
                     }
+                    if (loads_[node].coupling > 0.0)
+                    {
+                        out_.coupling_nodes.push_back(node);
+                        out_.coupling_farads.push_back(loads_[node].coupling);
+                    }
+                }
                 return std::move(out_);
             }
 
@@ -137,15 +150,15 @@ namespace rcx
                     if (same_point && ohms <= 0.0)
                     {
                         junction_nodes_.push_back(junction_nodes_.back());
-                        farads_[junction_nodes_.back()] += farads;
+                        loads_[junction_nodes_.back()].ground += farads;
                         continue;
                     }
                     junction_nodes_.push_back(add_node(points_[junctions_[i].point]));
                     if (!same_point)
                         continue;
                     add_resistor(junction_nodes_[i - 1], junction_nodes_[i], ohms);
-                    farads_[junction_nodes_[i - 1]] += farads / 2.0;
-                    farads_[junction_nodes_[i]] += farads / 2.0;
+                    loads_[junction_nodes_[i - 1]].ground += farads / 2.0;
+                    loads_[junction_nodes_[i]].ground += farads / 2.0;
                 }
                 for (std::size_t i = 0; i < terminals_.size(); ++i)
                     out_.terminal_nodes.push_back(node_at(terminal_points_[i], terminals_[i].layer));
@@ -162,7 +175,7 @@ namespace rcx
                 const WireLayer &layer = wires_.layers[wire.layer];
                 const double length_um = double(wire.length) / wires_.dbu_per_um;
                 const std::int64_t segments = std::max<std::int64_t>(1, std::int64_t(std::ceil(double(wire.length) / max_segment_)));
-                const double ohms = layer.ohms * length_um / double(segments), alone = layer.farads * length_um / double(segments);
+                const double segment_um = length_um / double(segments), ohms = layer.ohms * segment_um;
                 const le::Point from = points_[wire.from], to = points_[wire.to];
                 le::Point start = from;
                 std::uint32_t last = node_at(wire.from, wire.layer);
@@ -170,11 +183,14 @@ namespace rcx
                 {
                     const le::Point end{from.x + (to.x - from.x) * segment / segments, from.y + (to.y - from.y) * segment / segments};
                     const std::uint32_t next = segment == segments ? node_at(wire.to, wire.layer) : add_node(end);
-                    const double farads = alone + (metal_ ? metal_->farads({.layer = wire.layer, .from = start, .to = end}) : 0.0);
+                    const NearbyMetal::Added added = metal_ ? metal_->added({.layer = wire.layer, .from = start, .to = end}) : NearbyMetal::Added{};
                     start = end;
                     add_resistor(last, next, ohms);
-                    farads_[last] += farads / 2.0;
-                    farads_[next] += farads / 2.0;
+                    for (const std::uint32_t node : {last, next})
+                    {
+                        loads_[node].ground += (layer.ground_farads * segment_um + added.ground) / 2.0;
+                        loads_[node].coupling += (layer.coupling_farads * segment_um + added.coupling) / 2.0;
+                    }
                     last = next;
                 }
             }
@@ -182,7 +198,7 @@ namespace rcx
             std::uint32_t add_node(le::Point at)
             {
                 out_.nodes.push_back(at);
-                farads_.push_back(0.0);
+                loads_.emplace_back();
                 return std::uint32_t(out_.nodes.size() - 1);
             }
 
@@ -203,7 +219,7 @@ namespace rcx
             std::vector<Wire> wires_out_;
             std::vector<Junction> junctions_;
             std::vector<std::uint32_t> junction_nodes_;
-            std::vector<double> farads_;
+            std::vector<Load> loads_;
         };
     }
 

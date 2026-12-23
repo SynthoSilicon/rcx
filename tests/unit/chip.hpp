@@ -40,7 +40,7 @@ namespace rcx::test
             model.layers.push_back({.name = "M" + std::to_string(i),
                                     .width_um = wide ? 0.2 : 0.1,
                                     .ohms = wide ? 0.25 : i >= 4 ? 1.0 : 2.0,
-                                    .femtofarads = 0.11,
+                                    .ground_femtofarads = 0.11,
                                     .beside_femtofarads = 0.2,
                                     .above_femtofarads = 0.1,
                                     .below_femtofarads = 0.05});

@@ -866,7 +866,7 @@ TEST(Update, MoreNetworksChangeThanTheLogHolds)
         EXPECT_EQ(ok(estimate(chip.ctx, {.corner = corner, .model = "m"}, chip.top)).created, kNets);
     move_one(1000);
     for (ModelLayer &layer : model.layers)
-        layer.femtofarads *= 2.0;
+        layer.ground_femtofarads *= 2.0;
     chip.set(model);
     EXPECT_EQ(updated(&Report::updated), 3 * kNets + 1);
     move_one(2000);

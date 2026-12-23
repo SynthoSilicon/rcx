@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <limits>
+#include <numeric>
 
 using namespace rcx;
 using namespace rcx::test;
@@ -35,7 +36,7 @@ namespace
                                     .width_um = 0.1,
                                     .pitch_um = 0.2,
                                     .ohms = 1.0,
-                                    .farads = 0.1 * kFemto,
+                                    .ground_farads = 0.1 * kFemto,
                                     .farads_beside = 1.0 * kFemto,
                                     .farads_above = 0.5 * kFemto,
                                     .farads_below = 0.25 * kFemto});
@@ -43,6 +44,10 @@ namespace
     }
     // Cells of 6 um: 30 tracks.
     NearbyMetal make_metal(const Wires &wires = make_wires(), const le::Rect &die = {{0, 0}, {60000, 60000}}) { return ok(NearbyMetal::make(die, wires)); }
+
+    // What it adds to a wire, in fF.
+    double ground(const NearbyMetal &metal, const Span &span) { return metal.added(span).ground / kFemto; }
+    double coupling(const NearbyMetal &metal, const Span &span) { return metal.added(span).coupling / kFemto; }
 
     // A horizontal wire on layer 2 in the grid cell at the bottom left.
     Span wire(std::int64_t length, std::int64_t y = 1000) { return {.layer = 2, .from = {0, y}, .to = {length, y}}; }
@@ -123,29 +128,32 @@ TEST(NearbyMetal, SharesOfWires)
     // 60 um of wire is 10 of the 30 tracks of a cell, and covers a sixth of it.
     const std::vector<Span> spans(10, wire(6000));
     fill(metal, spans);
-    EXPECT_DOUBLE_EQ(metal.beside(2, here), 0.33);
-    EXPECT_DOUBLE_EQ(metal.covered(2, here), 0.17);
-    EXPECT_DOUBLE_EQ(metal.beside(2, there), 0.0);
-    EXPECT_DOUBLE_EQ(metal.beside(1, here), 0.0);
+    EXPECT_DOUBLE_EQ(metal.beside(2, here).all, 0.33);
+    EXPECT_DOUBLE_EQ(metal.covered(2, here).all, 0.17);
+    EXPECT_DOUBLE_EQ(metal.beside(2, there).all, 0.0);
+    EXPECT_DOUBLE_EQ(metal.beside(1, here).all, 0.0);
     // On layer 2: a third of what full neighbours add. On layer 1: a sixth of
     // what a covered layer above adds. Layer 2 is below nothing.
-    EXPECT_NEAR(metal.farads(wire(4000)) / kFemto, 4.0 * 0.33 * 1.0, 1e-9);
-    EXPECT_NEAR(metal.farads({.layer = 1, .from = {100, 0}, .to = {100, 4000}}) / kFemto, 4.0 * 0.17 * 0.5, 1e-9);
+    EXPECT_NEAR(coupling(metal, wire(4000)), 4.0 * 0.33 * 1.0, 1e-9);
+    EXPECT_NEAR(coupling(metal, {.layer = 1, .from = {100, 0}, .to = {100, 4000}}), 4.0 * 0.17 * 0.5, 1e-9);
     // Half of a wire in the next cell, which is empty.
-    EXPECT_NEAR(metal.farads(wire(12000)) / kFemto, 6.0 * 0.33, 1e-9);
-    EXPECT_EQ(metal.farads(wire(9000)), metal.farads({.layer = 2, .from = {9000, 1000}, .to = {0, 1000}}));
+    EXPECT_NEAR(coupling(metal, wire(12000)), 6.0 * 0.33, 1e-9);
+    EXPECT_EQ(coupling(metal, wire(9000)), coupling(metal, {.layer = 2, .from = {9000, 1000}, .to = {0, 1000}}));
     // Layer 1 is below layer 2.
     fill(metal, std::vector<Span>(20, {.layer = 1, .from = {100, 0}, .to = {100, 6000}}));
-    EXPECT_NEAR(metal.farads(wire(4000)) / kFemto, 4.0 * (0.33 * 1.0 + 0.33 * 0.25), 1e-9);
+    EXPECT_NEAR(coupling(metal, wire(4000)), 4.0 * (0.33 * 1.0 + 0.33 * 0.25), 1e-9);
     // More than fits is full.
     fill(metal, std::vector<Span>(100, wire(6000)));
-    EXPECT_DOUBLE_EQ(metal.beside(2, here), 1.0);
+    EXPECT_DOUBLE_EQ(metal.beside(2, here).all, 1.0);
     // Taking all of it away leaves nothing.
     metal.remove(metal.pieces(spans));
     metal.remove(metal.pieces(std::vector<Span>(100, wire(6000))));
     metal.refresh();
-    EXPECT_DOUBLE_EQ(metal.beside(2, here), 0.0);
-    EXPECT_NEAR(metal.farads(wire(4000)) / kFemto, 4.0 * 0.33 * 0.25, 1e-9);
+    EXPECT_DOUBLE_EQ(metal.beside(2, here).all, 0.0);
+    EXPECT_NEAR(coupling(metal, wire(4000)), 4.0 * 0.33 * 0.25, 1e-9);
+    // Without a power grid, none of it is to ground.
+    EXPECT_EQ(metal.beside(1, here).power, 0.0);
+    EXPECT_EQ(ground(metal, wire(4000)), 0.0);
 }
 
 TEST(NearbyMetal, CellsAtTheEdgeOfTheDie)
@@ -155,12 +163,12 @@ TEST(NearbyMetal, CellsAtTheEdgeOfTheDie)
     {
         NearbyMetal metal = make_metal(make_wires(), {{0, 0}, {width, 60000}});
         fill(metal, std::vector<Span>(10, {.layer = 1, .from = {width - 100, 0}, .to = {width - 100, 6000}}));
-        EXPECT_DOUBLE_EQ(metal.beside(1, {width - 100, 100}), std::round(100.0 * 10.0 * 0.2 / last) / 100.0) << width;
+        EXPECT_DOUBLE_EQ(metal.beside(1, {width - 100, 100}).all, std::round(100.0 * 10.0 * 0.2 / last) / 100.0) << width;
     }
     // A die smaller than a cell has one.
     NearbyMetal small = make_metal(make_wires(), {{1000, 1000}, {3000, 3000}});
     fill(small, {{.layer = 2, .from = {1000, 2000}, .to = {3000, 2000}}});
-    EXPECT_DOUBLE_EQ(small.beside(2, {1500, 1500}), 0.1); // one of its ten tracks
+    EXPECT_DOUBLE_EQ(small.beside(2, {1500, 1500}).all, 0.1); // one of its ten tracks
 }
 
 TEST(NearbyMetal, SharesOfFixedMetal)
@@ -176,25 +184,25 @@ TEST(NearbyMetal, SharesOfFixedMetal)
     // A strap 3 um wide along layer 2 covers half of a cell. A wire can be next
     // to it on either side: that's one of the 15 tracks that are left.
     set([](FixedMetal &fixed) { fixed.add(2, le::Rect{{0, 1000}, {60000, 4000}}); });
-    EXPECT_DOUBLE_EQ(metal.covered(2, here), 0.5);
-    EXPECT_DOUBLE_EQ(metal.beside(2, here), 0.07);
-    EXPECT_DOUBLE_EQ(metal.covered(2, {100, 7000}), 0.0);
+    EXPECT_DOUBLE_EQ(metal.covered(2, here).all, 0.5);
+    EXPECT_DOUBLE_EQ(metal.beside(2, here).all, 0.07);
+    EXPECT_DOUBLE_EQ(metal.covered(2, {100, 7000}).all, 0.0);
     // Wires share what is left: 5 more of the 15 tracks.
     fill(metal, std::vector<Span>(5, wire(6000)));
-    EXPECT_DOUBLE_EQ(metal.beside(2, here), 0.4);
-    EXPECT_DOUBLE_EQ(metal.covered(2, here), 0.58);
+    EXPECT_DOUBLE_EQ(metal.beside(2, here).all, 0.4);
+    EXPECT_DOUBLE_EQ(metal.covered(2, here).all, 0.58);
     // Fixed metal takes the place of what there was. Across the layer's
     // direction, nothing runs beside it.
     set([](FixedMetal &fixed) { fixed.add(2, le::Rect{{1000, 0}, {4000, 60000}}); });
-    EXPECT_DOUBLE_EQ(metal.beside(2, here), 0.33);
+    EXPECT_DOUBLE_EQ(metal.beside(2, here).all, 0.33);
     // No room at all: full, not without end.
     set([](FixedMetal &fixed) { fixed.add(2, le::Rect{{-99000, -99000}, {99000, 99000}}); });
-    EXPECT_DOUBLE_EQ(metal.covered(2, here), 1.0);
-    EXPECT_DOUBLE_EQ(metal.beside(2, here), 1.0);
+    EXPECT_DOUBLE_EQ(metal.covered(2, here).all, 1.0);
+    EXPECT_DOUBLE_EQ(metal.beside(2, here).all, 1.0);
     // Outside the die it's near no wire.
     set([](FixedMetal &fixed) { fixed.add(2, le::Rect{{-9000, -9000}, {99000, 0}}); });
-    EXPECT_DOUBLE_EQ(metal.covered(2, here), 0.08);
-    EXPECT_DOUBLE_EQ(metal.beside(2, here), 0.17);
+    EXPECT_DOUBLE_EQ(metal.covered(2, here).all, 0.08);
+    EXPECT_DOUBLE_EQ(metal.beside(2, here).all, 0.17);
     // Next to no room: a wire takes up a third of a tenth, not two thirds of
     // the twentieth that's left.
     NearbyMetal tight = make_metal();
@@ -202,7 +210,42 @@ TEST(NearbyMetal, SharesOfFixedMetal)
     most.add(2, le::Rect{{0, 0}, {5700, 60000}});
     tight.set_fixed(most);
     fill(tight, {wire(6000)});
-    EXPECT_DOUBLE_EQ(tight.beside(2, here), 0.33);
+    EXPECT_DOUBLE_EQ(tight.beside(2, here).all, 0.33);
+}
+
+TEST(NearbyMetal, SignalsAndPowerApart)
+{
+    NearbyMetal metal = make_metal();
+    const le::Point here{100, 100};
+    const auto expect = [&](double beside, double beside_power, double covered, double covered_power) {
+        EXPECT_DOUBLE_EQ(metal.beside(2, here).all, beside);
+        EXPECT_DOUBLE_EQ(metal.beside(2, here).power, beside_power);
+        EXPECT_DOUBLE_EQ(metal.covered(2, here).all, covered);
+        EXPECT_DOUBLE_EQ(metal.covered(2, here).power, covered_power);
+        const double beside_wires = beside - beside_power, covering_wires = covered - covered_power;
+        // On layer 2, what is beside it; on layer 1, what is above it.
+        const Span low{.layer = 1, .from = {100, 0}, .to = {100, 4000}};
+        EXPECT_NEAR(ground(metal, wire(4000)), 4.0 * beside_power, 1e-9);
+        EXPECT_NEAR(coupling(metal, wire(4000)), 4.0 * beside_wires, 1e-9);
+        EXPECT_NEAR(ground(metal, low), 4.0 * covered_power * 0.5, 1e-9);
+        EXPECT_NEAR(coupling(metal, low), 4.0 * covering_wires * 0.5, 1e-9);
+    };
+    // Half of a cell under a strap, whose sides are one of the 15 tracks left,
+    // and five wires, which are 5 of them and cover a twelfth.
+    FixedMetal strap(metal);
+    strap.add(2, le::Rect{{0, 1000}, {60000, 4000}});
+    metal.set_fixed(strap);
+    metal.refresh();
+    expect(0.07, 0.07, 0.5, 0.5);
+    fill(metal, std::vector<Span>(5, wire(6000)));
+    expect(0.4, 0.07, 0.58, 0.5);
+    // More than fits: the two keep their proportion. 100 wires are 100 tracks,
+    // and cover 10 um of the 6.
+    fill(metal, std::vector<Span>(95, wire(6000)));
+    expect(1.0, std::round(100.0 / 101.0) / 100.0, 1.0, std::round(100.0 * 0.5 / (0.5 + 10.0 / 6.0)) / 100.0);
+    metal.remove(metal.pieces(std::vector<Span>(100, wire(6000))));
+    metal.refresh();
+    expect(0.07, 0.07, 0.5, 0.5);
 }
 
 TEST(NearbyMetal, StrapsAllOverALayer)
@@ -216,11 +259,11 @@ TEST(NearbyMetal, StrapsAllOverALayer)
     metal.refresh();
     for (const le::Point at : {le::Point{100, 100}, {30000, 30000}, {59000, 59000}})
     {
-        EXPECT_DOUBLE_EQ(metal.covered(2, at), 0.25);
+        EXPECT_DOUBLE_EQ(metal.covered(2, at).all, 0.25);
         // One track of 20 every 4 um, and 5 of those are under the strap.
-        EXPECT_DOUBLE_EQ(metal.beside(2, at), 0.07);
+        EXPECT_DOUBLE_EQ(metal.beside(2, at).all, 0.07);
     }
-    EXPECT_DOUBLE_EQ(metal.covered(1, {100, 100}), 0.5);
+    EXPECT_DOUBLE_EQ(metal.covered(1, {100, 100}).all, 0.5);
 }
 
 TEST(NearbyMetal, PolygonsCountAsTheRectanglesTheyAreMadeOf)
@@ -240,14 +283,14 @@ TEST(NearbyMetal, PolygonsCountAsTheRectanglesTheyAreMadeOf)
         b.refresh();
         for (int x = 0; x < 10; ++x)
             for (int y = 0; y < 10; ++y)
-                EXPECT_DOUBLE_EQ(a.covered(2, {x * 6000 + 100, y * 6000 + 100}), b.covered(2, {x * 6000 + 100, y * 6000 + 100})) << x << " " << y;
+                EXPECT_DOUBLE_EQ(a.covered(2, {x * 6000 + 100, y * 6000 + 100}).all, b.covered(2, {x * 6000 + 100, y * 6000 + 100}).all) << x << " " << y;
     }
     NearbyMetal metal = make_metal();
     FixedMetal slanted(metal);
     slanted.add(2, std::vector<le::Point>{{0, 0}, {6000, 0}, {0, 6000}});
     metal.set_fixed(slanted);
     metal.refresh();
-    EXPECT_DOUBLE_EQ(metal.covered(2, {100, 100}), 0.5);
+    EXPECT_DOUBLE_EQ(metal.covered(2, {100, 100}).all, 0.5);
 }
 
 TEST(NearbyMetal, ASlantedStrapIsWhereItRuns)
@@ -270,7 +313,7 @@ TEST(NearbyMetal, ASlantedStrapIsWhereItRuns)
             metal.refresh();
             for (int x = 0; x < 10; ++x)
                 for (int y = 0; y < 10; ++y)
-                    EXPECT_NEAR(metal.covered(2, {x * 6000 + 100, y * 6000 + 100}), (mirrored ? 9 - x : x) == y ? 0.22 : 0.0, 0.0201)
+                    EXPECT_NEAR(metal.covered(2, {x * 6000 + 100, y * 6000 + 100}).all, (mirrored ? 9 - x : x) == y ? 0.22 : 0.0, 0.0201)
                         << x << " " << y << (backwards ? " backwards" : "") << (mirrored ? " mirrored" : "");
         }
 }
@@ -306,6 +349,28 @@ TEST(NearbyMetal, TellsWhichNetsAChangeReaches)
     }
 }
 
+TEST(NearbyMetal, WiresInPlaceOfPowerAreAChange)
+{
+    // Tracks are 0.2 um apart and wires 0.1 um wide, so ten strips of 0.1 um
+    // cover as much as ten wires do.
+    NearbyMetal metal = make_metal();
+    FixedMetal strips(metal);
+    for (int i = 0; i < 10; ++i)
+        strips.add(2, le::Rect{{0, 500 * i}, {6000, 500 * i + 100}});
+    metal.set_fixed(strips);
+    metal.refresh();
+    const Span low{.layer = 1, .from = {100, 0}, .to = {100, 5000}};
+    const Pieces below = metal.pieces(std::vector{low});
+    const NearbyMetal::Share power = metal.covered(2, {100, 100});
+    EXPECT_DOUBLE_EQ(power.all, 0.17);
+    EXPECT_DOUBLE_EQ(power.power, 0.17);
+    metal.set_fixed(FixedMetal(metal));
+    fill(metal, std::vector<Span>(10, wire(6000)));
+    EXPECT_DOUBLE_EQ(metal.covered(2, {100, 100}).all, power.all);
+    EXPECT_DOUBLE_EQ(metal.covered(2, {100, 100}).power, 0.0);
+    EXPECT_TRUE(metal.changed(below));
+}
+
 // --- Estimates ---
 
 namespace
@@ -326,12 +391,14 @@ namespace
             net = connect("n", {"a/Y", "b/A"});
             set(dense_model());
         }
-        double femtofarads(le::NetId of)
+        // To ground, as coupling, and both.
+        double ground() { return farads(network(net).value()) / kFemto; }
+        double coupling()
         {
-            const auto data = network(of);
-            return data ? farads(*data) / kFemto : -1.0;
+            const auto data = network(net).value();
+            return std::accumulate(data.cc_farads.begin(), data.cc_farads.end(), 0.0) / kFemto;
         }
-        double femtofarads() { return femtofarads(net); }
+        double femtofarads() { return ground() + coupling(); }
         Report updated() { return update(options); }
     };
     // Over the whole net, on M4: above it.
@@ -353,10 +420,12 @@ TEST(NearbyMetal, EstimatesUseIt)
     ok(estimate(row.ctx, row.options));
     const double alone = row.femtofarads();
     EXPECT_NEAR(alone, 9.0 * (0.11 + 0.025 * 0.2), 9.0 * 0.005 * 0.2 + 1e-9);
+    EXPECT_NEAR(row.ground(), 9.0 * 0.11, 1e-9);
     // Straps above and below: a quarter of M4 and half of M2.
     row.options.power_layers = {{.layer = "M4", .width_um = 1.0, .pitch_um = 4.0}, {.layer = "M2", .width_um = 2.0, .pitch_um = 4.0}};
     ok(estimate(row.ctx, row.options));
     EXPECT_NEAR(row.femtofarads(), alone + 9.0 * (0.25 * 0.1 + 0.5 * 0.05), 1e-9);
+    EXPECT_NEAR(row.ground(), 9.0 * (0.11 + 0.25 * 0.1 + 0.5 * 0.05), 1e-9);
     // A wire split into short pieces has the same capacitance.
     const double whole = row.femtofarads();
     row.options.max_segment_um = 1.0;
@@ -517,6 +586,7 @@ TEST(NearbyMetal, AnUpdateFollowsOtherNets)
     // 21 nets in 60 tracks' length of two cells: 21 * 9 / 360.
     const double beside = row.femtofarads();
     EXPECT_NEAR(beside, 9.0 * (0.11 + 0.525 * 0.2), 9.0 * 0.005 * 0.2 + 1e-9);
+    EXPECT_NEAR(row.ground(), 9.0 * 0.11, 1e-9);
 
     // One less, in each way that a net can go.
     const auto expect_less = [&](const auto &change, const auto &back) {
@@ -648,6 +718,16 @@ TEST(NearbyMetal, AnUpdateFollowsTheModel)
     row.set(dense_model());
     row.updated();
     EXPECT_GT(row.femtofarads(), 9.0 * 0.25);
+    // What it has apart from that metal, in both parts.
+    model = dense_model();
+    model.layers[2].coupling_femtofarads = 0.07;
+    const double coupling = row.coupling();
+    row.set(model);
+    row.updated();
+    EXPECT_NEAR(row.coupling(), coupling + 9.0 * 0.07, 1e-9);
+    EXPECT_NEAR(row.ground(), 9.0 * (0.11 + 0.1 + 0.05), 1e-9);
+    row.set(dense_model());
+    row.updated();
     // A corner scales what is added as well.
     const double typical = row.femtofarads();
     model = dense_model();
@@ -655,6 +735,46 @@ TEST(NearbyMetal, AnUpdateFollowsTheModel)
     row.set(model);
     row.updated();
     EXPECT_NEAR(row.femtofarads(), typical * 1.5, 1e-9);
+    // Unless it has values of its own, each of which an update follows.
+    model.corners[0].layers = {*layer_at(model, &model.corners[0], "M3")};
+    row.set(model);
+    EXPECT_EQ(row.updated().nets, 0u);
+    ModelLayer &own = model.corners[0].layers[0];
+    for (double ModelLayer::*value : {&ModelLayer::beside_femtofarads, &ModelLayer::above_femtofarads, &ModelLayer::below_femtofarads})
+    {
+        const double before = row.femtofarads(), share = value == &ModelLayer::beside_femtofarads ? coupling / 9.0 / 0.2 : 1.0;
+        const double added = own.*value;
+        own.*value *= 3.0;
+        row.set(model);
+        EXPECT_TRUE(row.updated().full);
+        EXPECT_NEAR(row.femtofarads(), before + 9.0 * share * 2.0 * added, 1e-9);
+    }
+}
+
+TEST(NearbyMetal, AnUpdateFollowsWiresThatTakePowersPlace)
+{
+    // 5 square microns of M4 over the net's left end: a strap, then ten nets'
+    // wires. The net's capacitance is the same, and becomes coupling.
+    Row row;
+    ok(estimate(row.ctx, row.options));
+    const double ground = row.ground(), coupling = row.coupling(), above = 4.5 * 0.14 * 0.1;
+    const le::ShapeId strap = row.strap(row.layout, "M4", {{0, 0}, {1000, 5000}});
+    row.updated();
+    EXPECT_NEAR(row.ground(), ground + above, 1e-9);
+    EXPECT_NEAR(row.coupling(), coupling, 1e-9);
+    ok(row.session.write("edit").delete_shape(strap));
+    for (int i = 0; i < 10; ++i)
+    {
+        const std::string a = "a" + std::to_string(i), b = "b" + std::to_string(i);
+        row.add(a, row.inv, {2000, 0});
+        row.add(b, row.inv, {3000, 20000}); // straight above
+        row.connect("n" + std::to_string(i), {a + "/Y", b + "/A"});
+    }
+    const Report report = row.updated();
+    EXPECT_FALSE(report.full);
+    EXPECT_EQ(report.updated, 1u);
+    EXPECT_NEAR(row.ground(), ground, 1e-9);
+    EXPECT_NEAR(row.coupling(), coupling + above, 1e-9);
 }
 
 TEST(NearbyMetal, OfABlock)

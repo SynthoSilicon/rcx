@@ -74,13 +74,24 @@ namespace rcx
         /// with these pieces. Always false after the first.
         bool changed(std::span<const Piece> pieces) const;
 
+        /// @brief A share, and how much of it is the power grid's: the rest is
+        /// signals' wires.
+        struct Share
+        {
+            double all = 0.0, power = 0.0;
+        };
         /// @brief The share of the tracks beside a wire on `layer` that are in
         /// use, and the share of `layer` that is covered, around a point.
-        double beside(std::uint32_t layer, le::Point at) const;
-        double covered(std::uint32_t layer, le::Point at) const;
+        Share beside(std::uint32_t layer, le::Point at) const;
+        Share covered(std::uint32_t layer, le::Point at) const;
 
-        /// @brief The capacitance that nearby metal adds to a wire.
-        double farads(const Span &span) const;
+        /// @brief The capacitance that nearby metal adds to a wire, in farads:
+        /// to ground from the power grid, and coupling from signals' wires.
+        struct Added
+        {
+            double ground = 0.0, coupling = 0.0;
+        };
+        Added added(const Span &span) const;
 
     private:
         friend class FixedMetal;
@@ -90,6 +101,13 @@ namespace rcx
             // What a wire gets for each dbu and step of a share.
             double beside = 0.0, above = 0.0, below = 0.0;
             bool horizontal = false;
+        };
+        // A share in steps, each rounded.
+        struct Steps
+        {
+            std::uint8_t all = 0, power = 0;
+
+            friend bool operator==(const Steps &, const Steps &) = default;
         };
 
         NearbyMetal() = default;
@@ -105,6 +123,7 @@ namespace rcx
         template <class Each>
         void walk(const Span &span, Each &&each) const;
         double area(std::uint32_t cell) const;
+        Share share(const std::vector<Steps> &steps, std::uint32_t layer, le::Point at) const;
         void count(std::span<const Piece> pieces, int sign);
         void work_out(std::uint32_t cell);
         void mark(std::uint32_t cell);
@@ -117,10 +136,10 @@ namespace rcx
         std::vector<Layer> layers_;
 
         // By layer, then row, then column.
-        std::vector<std::int64_t> lengths_;          // of the nets' wires, dbu
-        std::vector<float> fixed_area_;              // the share that fixed metal covers
-        std::vector<float> fixed_tracks_;            // the share of the tracks that its sides take up
-        std::vector<std::uint8_t> beside_, covered_; // in steps
+        std::vector<std::int64_t> lengths_;    // of the nets' wires, dbu
+        std::vector<float> fixed_area_;        // the share that fixed metal covers
+        std::vector<float> fixed_tracks_;      // the share of the tracks that its sides take up
+        std::vector<Steps> beside_, covered_;
 
         bool started_ = false; // refresh() ran
         bool all_touched_ = true;
