@@ -597,6 +597,29 @@ TEST(NearbyMetal, AnUpdateFollowsTheDieAndTheLayers)
     expect_error(rcx::update(row.ctx), "layer M3 has no PITCH");
 }
 
+TEST(NearbyMetal, AnUpdateFollowsTheWidthOfALayerOfPowerAlone)
+{
+    // Two wires of M4's own width over the net, which no net goes on and the
+    // model doesn't have.
+    Row row;
+    Model model = dense_model();
+    std::erase_if(model.layers, [](const ModelLayer &layer) { return layer.name != "M2" && layer.name != "M3"; });
+    row.set(model);
+    row.options.min_layer = "M2";
+    row.options.max_layer = "M3";
+    {
+        le::WriteView view = row.session.write("edit");
+        le::WireData wire{.route = ok(view.create_route({.layout = row.layout, .name = "VDD"})), .layer = row.layers.at("M4"), .is_special = true};
+        wire.segments = std::vector<le::WireSegment>{{.x = 0, .y = 2000, .length = 12000, .vertical = false}, {.x = 0, .y = 4000, .length = 12000, .vertical = false}};
+        ok(view.create_wire(std::move(wire)));
+    }
+    ok(estimate(row.ctx, row.options));
+    const double thin = row.femtofarads();
+    ok(row.session.write("edit").update_layer(row.layers.at("M4"), {.width = 1500}));
+    row.updated();
+    EXPECT_NEAR(row.femtofarads(), thin + 9.0 * (0.5 - 0.03) * 0.1, 1e-9);
+}
+
 TEST(NearbyMetal, AnUpdateFollowsTheModel)
 {
     Row row;
