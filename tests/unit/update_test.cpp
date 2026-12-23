@@ -6,8 +6,10 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <random>
+#include <thread>
 
 using namespace rcx;
 using namespace rcx::test;
@@ -659,6 +661,53 @@ namespace
         row.place(view, layout, "y", row.inv, y, {5000, 0});
         return other;
     }
+}
+
+TEST(Update, ACornerIsPlannedAndTheNextFails)
+{
+    // The first one's plan isn't carried out, and nothing it depends on
+    // changes before the next update.
+    Row row;
+    row.die({{0, 0}, {60000, 60000}});
+    row.set(dense_model());
+    ok(estimate(row.ctx, {.corner = "second", .model = "dense"}));
+    row.move("d", {40000, 0});
+    Model model = dense_model();
+    model.layers.erase(model.layers.begin() + 1); // M2, which wires go on
+    row.set(model);
+    EXPECT_FALSE(update(row.ctx));
+    row.set(dense_model());
+    for (const Report &report : ok(update(row.ctx)))
+        EXPECT_EQ(report.updated, 1u) << report.corner_name;
+}
+
+TEST(Update, EditsFromAnotherThread)
+{
+    // Pairs of cells, each moved once while updates run: none is lost when an
+    // edit comes between an update's plan and its writing.
+    constexpr int kPairs = 400;
+    Chip chip;
+    std::vector<le::PlacementId> places;
+    for (int i = 0; i < kPairs; ++i)
+    {
+        const std::string name = std::to_string(i);
+        chip.add("a" + name, chip.inv, {0, i * 2000});
+        chip.add("b" + name, chip.inv, {10000, i * 2000});
+        chip.connect("n" + name, {"a" + name + "/Y", "b" + name + "/A"});
+        places.push_back(chip.placement("b" + name));
+    }
+    ok(estimate(chip.ctx, {}));
+    std::atomic<bool> done = false;
+    std::thread editor([&] {
+        for (int i = 0; i < kPairs; ++i)
+            ok(chip.session.write("edit").update_placement(places[std::size_t(i)], {.location = le::Point{20000, i * 2000}}));
+        done = true;
+    });
+    while (!done)
+        ok(update(chip.ctx));
+    editor.join();
+    ok(update(chip.ctx));
+    chip.expect_right();
 }
 
 TEST(Update, ADesignIsDeletedWhileTwoShareItsCorner)
