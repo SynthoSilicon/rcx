@@ -656,6 +656,14 @@ namespace rcx
             const auto model = model_of(ctx, estimate.options);
             if (!model)
                 return std::unexpected(model.error());
+            // A model that had no corners may have been made again with one.
+            if (*model)
+            {
+                const auto chosen = choose_corner(**model, estimate.options, {});
+                if (!chosen)
+                    return std::unexpected(chosen.error());
+                estimate.options.model_corner = *chosen;
+            }
             while (true)
             {
                 std::optional<Plan> plan;

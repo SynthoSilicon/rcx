@@ -137,6 +137,7 @@ expect_error "unknown model" "*there is no model x: there is m" {rcx_estimate -m
 expect_error "corner alone" "*a model's corner needs a model" {rcx_report_layers -model_corner slow}
 expect "no corner after errors" [get_rc_corners] ""
 rcx_report_layers -model m -model_corner slow
+rcx_report_layers -model m -model_corner rc_corner:slow
 expect "a corner by its name" [rcx_estimate -rc_corner fast -model m] rc_corner:fast
 expect "another corner" [rcx_estimate -rc_corner late -model m -model_corner slow] rc_corner:late
 proc total {property net corner} {

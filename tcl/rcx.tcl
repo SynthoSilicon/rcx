@@ -126,7 +126,7 @@ proc rcx_estimate {args} {
     if {![rcx::_is_number ${-max_segment}]} {
         error "rcx_estimate: -max_segment takes a length in microns, got \"${-max_segment}\""
     }
-    rcx::_finish rcx_estimate [rcx_estimate_cmd [rcx::_name rc_corner ${-rc_corner}] ${-model} ${-model_corner} \
+    rcx::_finish rcx_estimate [rcx_estimate_cmd [rcx::_name rc_corner ${-rc_corner}] ${-model} [rcx::_name rc_corner ${-model_corner}] \
         [rcx::_name layer ${-min_layer}] [rcx::_name layer ${-max_layer}] [rcx::_lengths rcx_estimate ${-pair_lengths}] ${-max_segment} ${-replace}]
     return [rcx_last_result_cmd]
 }
@@ -162,7 +162,7 @@ proc rcx_report_layers {args} {
     rcx::_help rcx_report_layers $args
     set options [rcx::_options rcx_report_layers $args $rcx::layer_defaults]
     dict with options {}
-    rcx::_finish rcx_report_layers [rcx_report_layers_cmd ${-model} ${-model_corner} [rcx::_name layer ${-min_layer}] \
+    rcx::_finish rcx_report_layers [rcx_report_layers_cmd ${-model} [rcx::_name rc_corner ${-model_corner}] [rcx::_name layer ${-min_layer}] \
         [rcx::_name layer ${-max_layer}] [rcx::_lengths rcx_report_layers ${-pair_lengths}]]
     return
 }

@@ -304,6 +304,24 @@ TEST(Model, AnUpdateKeepsItsCornerWhenTheRcCornerIsRenamed)
     EXPECT_NEAR(pair.ohms(), 1.5 * 17.0, 1e-9);
 }
 
+TEST(Model, AnUpdateUsesTheCornerOfAModelThatHadNone)
+{
+    Pair pair;
+    Model model = make_model();
+    model.corners.clear();
+    pair.set(model);
+    ok(estimate(pair.ctx, {.model = "m"}));
+    EXPECT_NEAR(pair.ohms(), 17.0, 1e-9);
+    model.corners = {{.name = "slow", .resistance_scale = 2.0}};
+    pair.set(model);
+    EXPECT_EQ(pair.update({.model = "m"}).model_corner, "slow");
+    EXPECT_NEAR(pair.ohms(), 34.0, 1e-9);
+    // And keeps it when there are more.
+    model.corners.push_back({.name = "fast"});
+    pair.set(model);
+    EXPECT_EQ(pair.update({.model = "m", .model_corner = "slow"}).model_corner, "slow");
+}
+
 TEST(Model, AnUpdateWhoseModelNoLongerFitsChangesNothing)
 {
     Pair pair;
