@@ -414,6 +414,19 @@ TEST(Estimate, ABlockPlacedWithItsOwnLayout)
     chip.change("u", {.placement_status = le::PlacementStatus::PLACED});
     chip.update();
     EXPECT_NEAR(chip.wire_um(net), 16.0, 1e-9);
+
+    // Its own Placement is the one with its name, even with no place: another
+    // is only used once that's gone.
+    chip.change("u", {.placement_status = le::PlacementStatus::UNPLACED});
+    {
+        le::WriteView view = chip.session.write("edit");
+        chip.place(view, chip.layout, "other", view.root().get_instance(u)->reference_design, u, {99000, 50000}, le::Orientation::S);
+    }
+    chip.update();
+    EXPECT_FALSE(chip.network(net));
+    chip.unplace("u");
+    chip.update();
+    EXPECT_NEAR(chip.wire_um(net), 16.0, 1e-9);
 }
 
 TEST(Estimate, ABlockWithItsOwnLayoutPlacedTwice)

@@ -281,6 +281,26 @@ TEST(Update, ACellsBoundaryChanges)
     EXPECT_NEAR(row.wire_um(row.bd), 21.0, 1e-9);
 }
 
+TEST(Update, TheDieAreaOfACellWithNoAbstractChanges)
+{
+    // Its box is its own Layout's, and its pins are at the middle of it.
+    Row row;
+    le::ShapeId die;
+    {
+        le::WriteView view = row.session.write("edit");
+        const le::DesignId drawn = ok(view.create_design({.library = row.library, .name = "DRAWN"}));
+        le::ShapeData shape{.owner = le::ShapeOwner::layout(ok(view.create_layout({.design = drawn})))};
+        shape.rects = std::vector<le::Rect>{{{0, 0}, {2000, 2000}}};
+        die = ok(view.create_shape(std::move(shape)));
+        ok(view.update_placement(view.root().get_instance_placements(row.d).front(), {.reference_design = drawn}));
+    }
+    row.update();
+    EXPECT_NEAR(row.wire_um(row.bd), 19.5, 1e-9);
+    ok(row.session.write("edit").update_shape(die, {.rects = std::vector<le::Rect>{{{0, 0}, {4000, 2000}}}}));
+    row.update();
+    EXPECT_NEAR(row.wire_um(row.bd), 20.5, 1e-9);
+}
+
 TEST(Update, ACellIsDeletedWhereItIsPlaced)
 {
     // With and without an Abstract: its Placements are left with no cell.
@@ -469,6 +489,22 @@ TEST(Update, PutsBackANetworkSomethingElseChanged)
     }
     EXPECT_EQ(row.update().updated, 1u);
     EXPECT_EQ(row.network(row.bd)->cap_farads, right.cap_farads);
+
+    // Every field: parts are what a SPEF reader joins from several files.
+    {
+        const auto id = bd_network();
+        const le::NetParasiticsData &have = right;
+        const unsigned nodes = unsigned(have.node_count), resistors = unsigned(have.res_ohms.size()), caps = unsigned(have.cap_farads.size());
+        ok(row.session.write("edit").update_net_parasitics(id, {.part_instances = std::vector<le::OccurrenceOf<le::InstanceId>>{{row.a, {}}},
+                                                                .part_sources = std::vector<std::string>{"spef:part"},
+                                                                .part_node_start = std::vector<unsigned>{0, nodes},
+                                                                .part_res_start = std::vector<unsigned>{0, resistors},
+                                                                .part_cap_start = std::vector<unsigned>{0, caps},
+                                                                .part_cc_start = std::vector<unsigned>{0, 0}}));
+    }
+    EXPECT_EQ(row.update().updated, 1u);
+    EXPECT_TRUE(row.network(row.bd)->part_instances.empty());
+    EXPECT_TRUE(row.network(row.bd)->part_node_start.empty());
 
     // Now another source's: kept, whatever moves.
     {
@@ -874,4 +910,227 @@ TEST(Update, RandomEditsEqualEstimatingAgain)
         }
         EXPECT_GT(partial, 30u);
     }
+}
+
+TEST(Update, RandomEditsOfEveryKind)
+{
+    // On a design with a block that occurs twice in the top's Layout, one
+    // with a Layout of its own that's placed twice, and cells whose box comes
+    // from their Abstract's SIZE, its boundary or their Layout. An edit that's
+    // refused changes nothing.
+    std::size_t partial = 0;
+    for (unsigned seed = 0; seed < 60; ++seed)
+    {
+        SCOPED_TRACE("seed " + std::to_string(seed));
+        std::mt19937 random(seed);
+        const auto below = [&](std::size_t n) { return std::size_t(random() % n); };
+        const auto any = [&](const auto &ids) { return ids[below(ids.size())]; };
+        const auto point = [&](std::int64_t um) { return le::Point{std::int64_t(below(std::size_t(um))) * 1000, std::int64_t(below(std::size_t(um))) * 1000}; };
+        const auto box = [&] { return std::vector<le::Rect>{{{0, 0}, {std::int64_t(1 + below(5)) * 1000, std::int64_t(1 + below(5)) * 1000}}}; };
+
+        Chip chip;
+        std::vector<le::DesignId> cells{chip.inv, chip.buf}, designs;
+        std::vector<le::LayoutId> layouts{chip.layout};
+        {
+            le::WriteView view = chip.session.write("edit");
+            const le::DesignId outlined = chip.cell(view, "OUTLINED", {2000, 2000}, {{"A", {500, 1000}}, {"Y", {1500, 1000}}});
+            const le::AbstractId abstract = view.root().get_design_abstract(outlined);
+            ok(view.update_abstract(abstract, {.clear_size = true}));
+            le::ShapeData outline{.owner = le::ShapeOwner::abstract(abstract)};
+            outline.rects = box();
+            ok(view.create_shape(std::move(outline)));
+            const le::DesignId drawn = ok(view.create_design({.library = chip.library, .name = "DRAWN"}));
+            le::ShapeData die{.owner = le::ShapeOwner::layout(ok(view.create_layout({.design = drawn})))};
+            die.rects = box();
+            ok(view.create_shape(std::move(die)));
+            cells.insert(cells.end(), {outlined, drawn});
+
+            const auto block = [&](const std::string &name) {
+                const le::DesignId design = ok(view.create_design({.library = chip.library, .name = name}));
+                const le::SchematicId inside = ok(view.create_schematic({.design = design}));
+                const le::InstanceId i1 = chip.instance(view, inside, "i1", chip.inv), i2 = chip.instance(view, inside, "i2", chip.buf);
+                for (const char *port : {"in", "mid", "out"})
+                {
+                    const le::NetId net = ok(view.create_net({.schematic = inside, .name = port}));
+                    if (port != std::string("mid"))
+                        ok(view.create_port({.schematic = inside, .name = port, .direction = le::SignalDirection::INOUT, .net = net}));
+                }
+                const auto join = [&](le::InstanceId instance, const char *pin, const char *net) {
+                    ok(view.update_pin(chip.pin(view.root(), instance, pin), {.net = view.root().get_net_by_name(inside, net)}));
+                };
+                join(i1, "A", "in");
+                join(i1, "Y", "mid");
+                join(i2, "A", "mid");
+                join(i2, "Y", "out");
+                return design;
+            };
+            const le::DesignId soft = block("soft"), hard = block("hard");
+            const le::LayoutId inside = ok(view.create_layout({.design = hard}));
+            layouts.push_back(inside);
+            designs = cells;
+            designs.insert(designs.end(), {soft, hard});
+            le::ShapeData hard_die{.owner = le::ShapeOwner::layout(inside)};
+            hard_die.rects = std::vector<le::Rect>{{{0, 0}, {20000, 20000}}};
+            ok(view.create_shape(std::move(hard_die)));
+            const auto place_inside = [&](le::DesignId design, le::LayoutId in, const std::string &prefix) {
+                for (const le::InstanceId id : view.root().get_schematic_instances(view.root().get_design_schematic(design)))
+                {
+                    const le::InstanceData data = *view.root().get_instance(id);
+                    chip.place(view, in, prefix + data.name, data.reference_design, id, point(20));
+                }
+            };
+            place_inside(hard, inside, "");
+            for (const auto &[name, design] : {std::pair{"s1", soft}, {"s2", soft}, {"h1", hard}, {"h2", hard}})
+            {
+                const le::InstanceId id = ok(view.create_instance({.schematic = chip.schematic, .name = name, .reference_design = design}));
+                for (const char *pin : {"in", "out"})
+                    ok(view.create_pin({.instance = id, .name = pin}));
+                if (design == hard)
+                    chip.place(view, chip.layout, name, hard, id, point(200), le::Orientation(below(8)));
+                else
+                    place_inside(soft, chip.layout, std::string(name) + "/");
+            }
+        }
+        for (int i = 0; i < 6; ++i)
+            chip.add("c" + std::to_string(i), any(cells), point(200));
+        for (int i = 0; i < 6; ++i)
+            ok(chip.session.write("edit").create_net({.schematic = chip.schematic, .name = "n" + std::to_string(i)}));
+        const std::vector<le::NetId> top_nets = chip.session.read().root().get_schematic_nets(chip.schematic);
+        for (int i = 0; i < 2; ++i)
+            chip.port("p" + std::to_string(i), any(top_nets), point(200));
+        {
+            le::WriteView view = chip.session.write("edit");
+            for (const le::InstanceId id : view.root().get_schematic_instances(chip.schematic))
+                for (const le::PinId pin : view.root().get_instance_pins(id))
+                    ok(view.update_pin(pin, {.net = any(top_nets)}));
+        }
+        int made = 0;
+
+        const auto edit = [&] {
+            le::WriteView view = chip.session.write("edit");
+            const le::Root &root = view.root();
+            const std::vector<le::InstanceId> instances = root.get_instance_ids();
+            const std::vector<le::PlacementId> placements = root.get_placement_ids();
+            const std::vector<le::PinId> pins = root.get_pin_ids();
+            const std::vector<le::ShapeId> shapes = root.get_shape_ids();
+            const std::vector<le::TerminalId> terminals = root.get_terminal_ids();
+            const std::vector<le::NetId> nets = root.get_net_ids();
+            const std::vector<le::PhysicalPortId> ports = root.get_physical_port_ids();
+            const std::vector<le::PhysicalPortSegmentId> segments = root.get_physical_port_segment_ids();
+            const std::vector<le::NetParasiticsId> networks = root.get_net_parasitics_ids();
+            const std::string name = std::string(1, "csih"[below(4)]) + std::to_string(below(6));
+            const std::string pin_name = below(2) ? "A" : below(2) ? "Y" : "Z";
+            const auto net_beside = [&](le::PinId pin) {
+                return any(root.get_schematic_nets(root.get_instance(root.get_pin(pin)->instance)->schematic));
+            };
+            switch (below(27))
+            {
+            case 0:
+            case 1:
+            case 2:
+                if (!placements.empty())
+                    (void)view.update_placement(any(placements), {.location = point(200)});
+                break;
+            case 3:
+                if (!placements.empty())
+                    (void)view.update_placement(any(placements), {.orientation = le::Orientation(below(8))});
+                break;
+            case 4:
+                if (!placements.empty())
+                    (void)view.update_placement(any(placements), {.placement_status = below(3) ? le::PlacementStatus::PLACED : le::PlacementStatus::UNPLACED});
+                break;
+            case 5:
+                if (!placements.empty())
+                    (void)view.update_placement(any(placements), {.name = below(2) ? name : name + "/i" + std::to_string(1 + below(2))});
+                break;
+            case 6:
+                if (!placements.empty())
+                    (void)view.update_placement(any(placements), {.reference_design = any(cells)});
+                break;
+            case 7:
+                if (!placements.empty())
+                    (void)view.update_placement(any(placements), {.instance = any(instances)});
+                break;
+            case 8:
+                if (!placements.empty())
+                    (void)view.delete_placement(any(placements));
+                break;
+            case 9:
+            {
+                const le::InstanceId id = any(instances);
+                (void)view.create_placement({.layout = any(layouts),
+                                             .name = below(2) ? root.get_instance(id)->name : "s1/" + root.get_instance(id)->name,
+                                             .reference_design = root.get_instance(id)->reference_design,
+                                             .instance = id,
+                                             .placement_status = le::PlacementStatus::PLACED,
+                                             .location = point(200)});
+                break;
+            }
+            case 10: (void)view.update_instance(any(instances), {.name = name}); break;
+            case 11: (void)view.update_instance(any(instances), {.reference_design = any(designs)}); break;
+            case 12:
+                if (below(3) == 0)
+                {
+                    (void)view.delete_instance(any(instances));
+                    break;
+                }
+                [[fallthrough]];
+            case 26:
+            {
+                const std::string added = "a" + std::to_string(made++);
+                const le::DesignId cell = any(cells);
+                const le::InstanceId id = chip.instance(view, chip.schematic, added, cell);
+                for (const le::PinId pin : root.get_instance_pins(id))
+                    ok(view.update_pin(pin, {.net = net_beside(pin)}));
+                chip.place(view, chip.layout, added, cell, id, point(200));
+                break;
+            }
+            case 13:
+            case 14:
+            case 15:
+            {
+                const le::PinId pin = any(pins);
+                (void)view.update_pin(pin, {.net = net_beside(pin)});
+                break;
+            }
+            case 16: (void)view.update_pin(any(pins), {.name = pin_name}); break;
+            case 17: (void)view.update_net(any(nets), {.use = below(4) ? le::SignalUse::SIGNAL : le::SignalUse::POWER}); break;
+            case 18: (void)view.update_shape(any(shapes), {.rects = box()}); break;
+            case 19: (void)view.update_terminal(any(terminals), {.name = pin_name}); break;
+            case 20: (void)view.update_abstract(root.get_design_abstract(any(cells)), {.size = below(3) ? le::Point{3000, 2000} : le::Point{2000, 4000}}); break;
+            case 21: (void)view.update_abstract(root.get_design_abstract(any(cells)), {.origin = {{100, 0}}}); break;
+            case 22: (void)view.update_physical_port(any(ports), {.net = any(root.get_schematic_nets(chip.schematic))}); break;
+            case 23: (void)view.update_physical_port_segment(any(segments), {.placement_status = le::PlacementStatus::UNPLACED}); break;
+            case 24: (void)view.update_layer(chip.layers.at("M" + std::to_string(2 + below(4))), {.resistance = 0.1 * double(1 + below(3))}); break;
+            case 25:
+                if (!networks.empty())
+                {
+                    if (below(2))
+                        (void)view.delete_net_parasitics(any(networks));
+                    else
+                        (void)view.update_net_parasitics(any(networks), {.source = below(2) ? "spef" : "rcx"});
+                }
+                break;
+            }
+        };
+
+        ok(estimate(chip.ctx, {}));
+        for (int round = 0; round < 60; ++round)
+        {
+            for (std::size_t edits = 1 + below(3); edits > 0; --edits)
+                if (below(8))
+                    edit();
+                else
+                {
+                    ok(chip.session.write().undo());
+                    if (chip.session.read().root().get_rc_corner_ids().empty() || below(3) == 0)
+                        ok(chip.session.write().redo());
+                }
+            partial += !ok(update(chip.ctx)).front().full;
+            chip.expect_right();
+            if (testing::Test::HasFailure())
+                return;
+        }
+    }
+    EXPECT_GT(partial, 1000u);
 }

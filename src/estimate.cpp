@@ -117,8 +117,10 @@ namespace rcx
                    a.node_pin_index == b.node_pin_index && a.node_ports == b.node_ports && a.node_port_index == b.node_port_index &&
                    a.node_x == b.node_x && a.node_y == b.node_y && a.node_names == b.node_names && a.res_a == b.res_a && a.res_b == b.res_b &&
                    a.res_ohms == b.res_ohms && a.cap_node == b.cap_node && a.cap_farads == b.cap_farads && a.cc_node == b.cc_node &&
-                   a.cc_other == b.cc_other && a.cc_other_node == b.cc_other_node && a.cc_farads == b.cc_farads && a.c1 == b.c1 && a.r == b.r &&
-                   a.c2 == b.c2;
+                   a.cc_other == b.cc_other && a.cc_other_node == b.cc_other_node && a.cc_farads == b.cc_farads &&
+                   a.part_instances == b.part_instances && a.part_sources == b.part_sources && a.part_node_start == b.part_node_start &&
+                   a.part_res_start == b.part_res_start && a.part_cap_start == b.part_cap_start && a.part_cc_start == b.part_cc_start &&
+                   a.c1 == b.c1 && a.r == b.r && a.c2 == b.c2;
         }
 
         // Everything of a network, so that nothing of an edited one is left.
@@ -144,6 +146,12 @@ namespace rcx
             changes.cc_other = data.cc_other;
             changes.cc_other_node = data.cc_other_node;
             changes.cc_farads = data.cc_farads;
+            changes.part_instances = data.part_instances;
+            changes.part_sources = data.part_sources;
+            changes.part_node_start = data.part_node_start;
+            changes.part_res_start = data.part_res_start;
+            changes.part_cap_start = data.part_cap_start;
+            changes.part_cc_start = data.part_cc_start;
             changes.clear_c1 = changes.clear_r = changes.clear_c2 = true;
             return changes;
         }
@@ -358,9 +366,9 @@ namespace rcx
                         return false;
                     if (entry.parent.klass == PhysicalPortSegment)
                         ports = true;
-                    // A cell's pins or outline, or a block's die area.
+                    // A cell's pins or outline, or a block's or cell's die area.
                     return entry.parent.klass != TerminalPort && entry.parent.klass != Abstract &&
-                           (entry.parent.klass != Layout || !saved.pins->has_blocks());
+                           (entry.parent.klass != Layout || !saved.pins->uses_die_areas());
                 case Abstract:
                 case Terminal:
                 case TerminalPort:

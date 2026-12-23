@@ -95,9 +95,11 @@ namespace rcx
                 continue;
             const le::PlacementId id = find_placement(view, flat, hiers[hier].parent, hiers[hier].instance);
             const le::PlacementData *placement = root.get_placement(id);
-            if (!placement || !has_place(*placement))
+            if (!placement)
                 continue;
             block_placements_.insert(id);
+            if (!has_place(*placement))
+                continue;
             const le::LayoutId own = root.get_design_layout(instance->reference_design);
             const Transform turn =
                 place(placement->orientation.value_or(le::Orientation::N), layout_box(view, own).value_or(le::Rect{}), *placement->location);
@@ -200,7 +202,9 @@ namespace rcx
         Cell &cell = it->second;
         const le::Root &root = view.root();
         const le::AbstractId abstract = root.get_design_abstract(design);
-        cell.box = abstract_box(view, abstract).or_else([&] { return layout_box(view, root.get_design_layout(design)); }).value_or(le::Rect{});
+        const std::optional<le::Rect> box = abstract_box(view, abstract);
+        cell_without_box_ |= !box;
+        cell.box = box.or_else([&] { return layout_box(view, root.get_design_layout(design)); }).value_or(le::Rect{});
         if (!root.get_abstract(abstract))
             return;
         for (const le::TerminalId id : root.get_abstract_terminals(abstract))
@@ -298,7 +302,7 @@ namespace rcx
         {
             const bool once = occurs_once(instance->schematic);
             // A block's, which may give its cells a Layout to be in.
-            if (has_place(*data) && root.get_layout(root.get_design_layout(instance->reference_design)))
+            if (root.get_layout(root.get_design_layout(instance->reference_design)))
                 if (const auto hiers = schematic_hiers_.find(instance->schematic); hiers != schematic_hiers_.end())
                 {
                     le::Occurrence path = flat.path(hiers->second.front());

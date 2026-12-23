@@ -64,9 +64,10 @@ namespace rcx
         bool placement_changed(const le::ext::ReadView &view, const le::FlatConnectivity &flat, le::PlacementId placement, std::vector<Index> &leaves);
         /// @brief Reads where every top port is again.
         void ports_changed(const le::ext::ReadView &view, const le::FlatConnectivity &flat);
-        /// @brief Whether any block is placed with a Layout of its own, whose
-        /// die area says where its cells are.
-        bool has_blocks() const { return !block_placements_.empty(); }
+        /// @brief Whether the die area of a Layout below the top one says where
+        /// something is: a block with a Layout of its own, or a cell with no
+        /// Abstract to give its box.
+        bool uses_die_areas() const { return !block_placements_.empty() || cell_without_box_; }
         /// @brief The leaves an Instance occurs as.
         std::vector<Index> leaves_of(const le::Root &root, const le::FlatConnectivity &flat, le::InstanceId instance) const;
 
@@ -108,6 +109,7 @@ namespace rcx
         le::LayoutId layout_;
         std::unordered_map<le::LayerId, std::uint32_t> layers_;
         std::unordered_map<le::DesignId, Cell> cells_;
+        bool cell_without_box_ = false; // one whose Abstract gives none
         std::vector<Frame> frames_; // by hierarchical occurrence
         std::unordered_map<le::LayoutId, std::vector<Index>> layout_blocks_; // the Frame::block of each
         std::unordered_map<le::SchematicId, std::vector<Index>> schematic_hiers_;
@@ -115,7 +117,7 @@ namespace rcx
         // The other way: several where the Placement is in the Layout of a
         // block that's placed several times.
         std::unordered_multimap<le::PlacementId, Index> placement_leaves_;
-        std::unordered_set<le::PlacementId> block_placements_; // those with a frame
+        std::unordered_set<le::PlacementId> block_placements_; // those of blocks with a Layout, placed or not
         std::vector<std::optional<Terminal>> ports_;
     };
 }
