@@ -351,24 +351,28 @@ TEST(NearbyMetal, TellsWhichNetsAChangeReaches)
 
 TEST(NearbyMetal, WiresInPlaceOfPowerAreAChange)
 {
-    // Tracks are 0.2 um apart and wires 0.1 um wide, so ten strips of 0.1 um
-    // cover as much as ten wires do.
-    NearbyMetal metal = make_metal();
-    FixedMetal strips(metal);
-    for (int i = 0; i < 10; ++i)
-        strips.add(2, le::Rect{{0, 500 * i}, {6000, 500 * i + 100}});
-    metal.set_fixed(strips);
-    metal.refresh();
+    // Strips of 0.1 um in a cell, and then wires that come to the same share:
+    // ten of each cover as much, and 12 strips are beside as many wires as 15
+    // wires, as they also leave fewer tracks.
     const Span low{.layer = 1, .from = {100, 0}, .to = {100, 5000}};
-    const Pieces below = metal.pieces(std::vector{low});
-    const NearbyMetal::Share power = metal.covered(2, {100, 100});
-    EXPECT_DOUBLE_EQ(power.all, 0.17);
-    EXPECT_DOUBLE_EQ(power.power, 0.17);
-    metal.set_fixed(FixedMetal(metal));
-    fill(metal, std::vector<Span>(10, wire(6000)));
-    EXPECT_DOUBLE_EQ(metal.covered(2, {100, 100}).all, power.all);
-    EXPECT_DOUBLE_EQ(metal.covered(2, {100, 100}).power, 0.0);
-    EXPECT_TRUE(metal.changed(below));
+    for (const bool beside : {false, true})
+    {
+        NearbyMetal metal = make_metal();
+        const auto share = [&] { return beside ? metal.beside(2, {100, 100}) : metal.covered(2, {100, 100}); };
+        FixedMetal strips(metal);
+        for (int i = 0; i < (beside ? 12 : 10); ++i)
+            strips.add(2, le::Rect{{0, 500 * i + 200}, {6000, 500 * i + 300}});
+        metal.set_fixed(strips);
+        metal.refresh();
+        const NearbyMetal::Share power = share();
+        EXPECT_DOUBLE_EQ(power.all, beside ? 0.5 : 0.17);
+        EXPECT_DOUBLE_EQ(power.power, power.all);
+        metal.set_fixed(FixedMetal(metal));
+        fill(metal, std::vector<Span>(beside ? 15 : 10, wire(6000)));
+        EXPECT_DOUBLE_EQ(share().all, power.all);
+        EXPECT_DOUBLE_EQ(share().power, 0.0);
+        EXPECT_TRUE(metal.changed(metal.pieces(std::vector{beside ? wire(5000) : low})));
+    }
 }
 
 // --- Estimates ---
