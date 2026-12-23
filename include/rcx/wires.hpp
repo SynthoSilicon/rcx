@@ -23,7 +23,10 @@ namespace rcx
         double width_um = 0.0;
         /// @brief Of a wire of the default width, per micron.
         double ohms = 0.0;
-        double farads = 0.0;
+        /// @brief To ground and to other signals' wires, which only a model
+        /// tells apart: the LEF's is all to ground.
+        double ground_farads = 0.0;
+        double coupling_farads = 0.0;
 
         friend bool operator==(const WireLayer &, const WireLayer &) = default;
     };
@@ -49,7 +52,7 @@ namespace rcx
         /// @brief via_ohms[i]: one via between layers[i] and layers[i + 1];
         /// 0 if the LEF or the model doesn't say.
         std::vector<double> via_ohms;
-        /// @brief Those vias' capacitance, which only a model has.
+        /// @brief Those vias' capacitance to ground, which only a model has.
         std::vector<double> via_farads;
         /// @brief From the bottom; never empty.
         std::vector<LayerPair> pairs;

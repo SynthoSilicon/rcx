@@ -227,8 +227,14 @@ namespace rcx
             data.res_a = network.res_a;
             data.res_b = network.res_b;
             data.res_ohms = network.ohms;
-            data.cap_node = network.cap_nodes;
-            data.cap_farads = network.farads;
+            data.cap_node = network.ground_nodes;
+            data.cap_farads = network.ground_farads;
+            // To wires that aren't routed yet, so it names no other net: a
+            // timer can still treat it as coupling.
+            data.cc_node = network.coupling_nodes;
+            data.cc_farads = network.coupling_farads;
+            data.cc_other.resize(network.coupling_nodes.size());
+            data.cc_other_node = std::vector<std::uint32_t>(network.coupling_nodes.size(), 0);
             assert(!le::edit::check_net_parasitics(root, data));
             return wanted;
         }

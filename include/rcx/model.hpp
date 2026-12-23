@@ -5,6 +5,7 @@
 #include <le/extension.hpp>
 
 #include <expected>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -17,7 +18,10 @@ namespace rcx
         /// @brief That width. An estimate checks that it's the LEF's.
         double width_um = 0.0;
         double ohms = 0.0;
-        double femtofarads = 0.0;
+        /// @brief To what doesn't switch, such as the substrate and the power
+        /// grid, and to other signals' wires. A wire's is the sum.
+        double ground_femtofarads = 0.0;
+        double coupling_femtofarads = 0.0;
 
         friend bool operator==(const ModelLayer &, const ModelLayer &) = default;
     };
@@ -32,12 +36,18 @@ namespace rcx
         friend bool operator==(const ModelVia &, const ModelVia &) = default;
     };
 
-    /// @brief What a corner's R and C are of the model's.
+    /// @brief What R and C are at a corner: the model's times its factors, or
+    /// values of its own.
     struct ModelCorner
     {
         std::string name;
         double resistance_scale = 1.0;
+        /// @brief Of the capacitance to ground and the coupling alike.
         double capacitance_scale = 1.0;
+        /// @brief The layers and vias, of the model's, that have their own
+        /// values at this corner. The factors aren't for these.
+        std::vector<ModelLayer> layers = {};
+        std::vector<ModelVia> vias = {};
 
         friend bool operator==(const ModelCorner &, const ModelCorner &) = default;
     };
@@ -57,6 +67,14 @@ namespace rcx
     std::expected<void, std::string> add_layer(Model &model, ModelLayer layer);
     std::expected<void, std::string> add_via(Model &model, ModelVia via);
     std::expected<void, std::string> add_corner(Model &model, ModelCorner corner);
+    // Its own values for a layer or via that the model has already.
+    std::expected<void, std::string> add_layer(const Model &model, ModelCorner &corner, ModelLayer layer);
+    std::expected<void, std::string> add_via(const Model &model, ModelCorner &corner, ModelVia via);
+
+    /// @brief A layer or via as it is at a corner (null: with the model's
+    /// values as they are); nothing if the model doesn't have it.
+    std::optional<ModelLayer> layer_at(const Model &model, const ModelCorner *corner, const std::string &name);
+    std::optional<ModelVia> via_at(const Model &model, const ModelCorner *corner, const std::string &name);
 
     /// @brief Keeps a model for this session, in place of any of its name, or
     /// says why it can't be used. Models aren't saved with the database, and

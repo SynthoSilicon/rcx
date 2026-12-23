@@ -67,9 +67,10 @@ proc rcx::_finish {command status} {
     puts -nonewline [rcx_last_messages_cmd]
 }
 
-# Where an rcx_model block's error is, by the line of its command: in the file
-# if the block is written out there, else in the block. `frame` is the
-# rcx_model command's, `how` are the error's return options.
+# Where a block's error is, by the line of its command: in the file if the block
+# is written out there, else in the block, as for a block inside another, where
+# Tcl has no file's line. `frame` is that of the command the block was given to,
+# `how` are the error's return options.
 proc rcx::_error_line {frame block how} {
     if {![regexp {.*\("uplevel" body line (\d+)\)} [dict get $how -errorinfo] -> line]} {
         return ""
@@ -92,9 +93,33 @@ proc rcx::_error_line {frame block how} {
     return "[file tail [dict get $frame file]] line $at: "
 }
 
+# Runs the block that the calling proc was given, where that was called. `what`
+# is the command and the name of what the block fills in, and `end` the command
+# that keeps it (1) or not (0).
+proc rcx::_run_block {what block end} {
+    # Tcl has no frame for a caller that isn't a script, such as `after`.
+    if {[catch {info frame -2} frame]} {
+        set frame {type eval}
+    }
+    set code [catch {uplevel 2 $block} message how]
+    if {$code == 1} {
+        $end 0
+        return -code error -errorinfo [dict get $how -errorinfo] -errorcode [dict get $how -errorcode] \
+            "$what: [rcx::_error_line $frame $block $how]$message"
+    }
+    if {$code != 0} {
+        $end 0
+        error "$what: a return, break or continue ended the block early"
+    }
+    if {[$end 1] != 0} {
+        error "$what: [rcx_last_error_cmd]"
+    }
+}
+
 # Carries out a command of an rcx_model block, called from its own proc.
 # `kind` is what it adds, by the name that starts its arguments, or `units`.
-# A flag whose default is empty has to be given.
+# A flag whose default is empty has to be given, except in a corner's block,
+# where what is left out is as in the model.
 proc rcx::_model_command {command kind arguments defaults} {
     set values {}
     if {$kind ne "units"} {
@@ -106,15 +131,21 @@ proc rcx::_model_command {command kind arguments defaults} {
         lappend values [rcx::_name [expr {$kind eq "corner" ? "rc_corner" : "layer"}] $name]
     }
     dict for {flag value} [rcx::_options $command $arguments $defaults] {
+        if {$value eq "" && $flag ni $arguments && $kind in {layer via} && [rcx_in_corner_cmd]} {
+            lappend values ""
+            continue
+        }
         if {$value eq ""} {
             error "$command: needs $flag"
         }
         if {$kind ne "units" && ![rcx::_is_number $value]} {
             error "$command: $flag takes a number, got \"$value\""
         }
-        lappend values $value
+        # As C reads it, which has no octal or binary numbers.
+        lappend values [expr {$kind eq "units" ? $value : $value + 0.0}]
     }
-    if {[rcx_model_${kind}_cmd {*}$values] != 0} {
+    set run [expr {$kind eq "corner" ? "rcx_begin_corner_cmd" : "rcx_model_${kind}_cmd"}]
+    if {[$run {*}$values] != 0} {
         error "$command: [rcx_last_error_cmd]"
     }
 }
@@ -189,28 +220,12 @@ proc rcx_model {args} {
     if {[rcx_begin_model_cmd $name] != 0} {
         error "rcx_model $name: [rcx_last_error_cmd]"
     }
-    # Tcl has no frame for a caller that isn't a script, such as `after`.
-    if {[catch {info frame -1} frame]} {
-        set frame {type eval}
-    }
-    set code [catch {uplevel 1 $block} message how]
-    if {$code == 1} {
-        rcx_end_model_cmd 0
-        return -code error -errorinfo [dict get $how -errorinfo] -errorcode [dict get $how -errorcode] \
-            "rcx_model $name: [rcx::_error_line $frame $block $how]$message"
-    }
-    if {$code != 0} {
-        rcx_end_model_cmd 0
-        error "rcx_model $name: a return, break or continue ended the block early"
-    }
-    if {[rcx_end_model_cmd 1] != 0} {
-        error "rcx_model $name: [rcx_last_error_cmd]"
-    }
+    rcx::_run_block "rcx_model $name" $block rcx_end_model_cmd
     return $name
 }
 register_command_help rcx_model \
     "rcx_model \[-help\] <name> <block> - Makes a model of a process's R and C, for rcx_estimate -model" \
-    "Makes a model of a process: the resistance and capacitance of its wires and vias, and what its corners scale them by. The block is Tcl, run where the command is, with four more commands: rcx_units, first, then rcx_layer, rcx_via and rcx_corner. Every value is checked, and a model is only made if all are right: after an error, one of this name made before is still there. Otherwise it takes that one's place, and rcx_update brings the estimates made with it up to date. A model lasts as long as the session, isn't saved with the database, and isn't an undo step. Returns the name. Docs: MODEL_FILES.md." \
+    "Makes a model of a process: the resistance and capacitance of its wires and vias, and how they differ at its corners. The block is Tcl, run where the command is, with four more commands: rcx_units, first, then rcx_layer, rcx_via and rcx_corner. Every value is checked, and a model is only made if all are right: after an error, one of this name made before is still there. Otherwise it takes that one's place, and rcx_update brings the estimates made with it up to date. A model lasts as long as the session, isn't saved with the database, and isn't an undo step. Returns the name. Docs: MODEL_FILES.md." \
     {
         {<name> {type str required 1 description {The model's name}}}
         {<block> {type str required 1 description {The commands that make it, in braces}}}
@@ -233,44 +248,53 @@ register_command_help rcx_units \
 
 proc rcx_layer {args} {
     rcx::_help rcx_layer $args
-    rcx::_model_command rcx_layer layer $args {-width {} -resistance {} -capacitance {}}
+    rcx::_model_command rcx_layer layer $args {-width {} -resistance {} -ground_capacitance {} -coupling_capacitance {}}
 }
 register_command_help rcx_layer \
-    "rcx_layer \[-help\] <name> -width <length> -resistance <value> -capacitance <value> - Gives a model the R and C of a routing layer's wires" \
-    "In an rcx_model block: the resistance and capacitance of a routing layer's wires, for each unit of their length. The capacitance is all of a wire's: to the ground and to its neighbours." \
+    "rcx_layer \[-help\] <name> -width <length> -resistance <value> -ground_capacitance <value> -coupling_capacitance <value> - Gives a model the R and C of a routing layer's wires" \
+    "In an rcx_model block: the resistance and capacitance of a routing layer's wires, for each unit of their length. All of a wire's capacitance is the sum of the two. In an rcx_corner block: the values at that corner, where any may be left out." \
     {
         {<name> {type str required 1 description {The routing layer, as the LEF calls it}}}
         {-width {type double required 1 description {The width of the wires that the values are for. An estimate checks that it's the layer's WIDTH in the LEF}}}
         {-resistance {type double required 1 description {Resistance per unit of length, not per square}}}
-        {-capacitance {type double required 1 description {Capacitance per unit of length}}}
+        {-ground_capacitance {type double required 1 description {Capacitance per unit of length to what doesn't switch, such as the substrate and the power grid: what SPEF gives to ground. 0 or more}}}
+        {-coupling_capacitance {type double required 1 description {Capacitance per unit of length to other signals' wires, all together: what SPEF gives between two nets. 0 or more}}}
         {-help {type flag required 0 description {Show this usage message and return immediately}}}
     }
 
 proc rcx_via {args} {
     rcx::_help rcx_via $args
-    rcx::_model_command rcx_via via $args {-resistance {} -capacitance 0}
+    rcx::_model_command rcx_via via $args [list -resistance {} -capacitance [expr {[rcx_in_corner_cmd] ? "" : 0}]]
 }
 register_command_help rcx_via \
     "rcx_via \[-help\] <cut_layer> -resistance <value> \[-capacitance <value>\] - Gives a model the R and C of a via" \
-    "In an rcx_model block: the resistance and capacitance of one via." \
+    "In an rcx_model block: the resistance and capacitance of one via. In an rcx_corner block: the values at that corner, where either may be left out." \
     {
         {<cut_layer> {type str required 1 description {The cut layer it goes through, as the LEF calls it}}}
         {-resistance {type double required 1 description {Resistance of one via}}}
-        {-capacitance {type double required 0 description {Capacitance of one via, on top of its wires' (default 0)}}}
+        {-capacitance {type double required 0 description {Capacitance of one via to ground, on top of its wires' (default 0)}}}
         {-help {type flag required 0 description {Show this usage message and return immediately}}}
     }
 
 proc rcx_corner {args} {
     rcx::_help rcx_corner $args
+    # The name and flags with their values, and then maybe the block.
+    set block ""
+    if {[llength $args] > 1 && [llength $args] % 2 == 0 && ![string match -* [lindex $args end]]} {
+        set block [lindex $args end]
+        set args [lrange $args 0 end-1]
+    }
     rcx::_model_command rcx_corner corner $args {-resistance_scale 1 -capacitance_scale 1}
+    rcx::_run_block "rcx_corner [lindex $args 0]" $block rcx_end_corner_cmd
 }
 register_command_help rcx_corner \
-    "rcx_corner \[-help\] <name> \[-resistance_scale <factor>\] \[-capacitance_scale <factor>\] - Gives a model a corner" \
-    "In an rcx_model block: a corner, by what it multiplies the resistance and capacitance of every layer and via by. A model without one has a single corner that changes nothing." \
+    "rcx_corner \[-help\] <name> \[-resistance_scale <factor>\] \[-capacitance_scale <factor>\] \[<block>\] - Gives a model a corner" \
+    "In an rcx_model block: a corner, by what it multiplies the model's resistances and capacitances by, or by values of its own, or both. The block has rcx_layer and rcx_via commands, for layers and vias that the model has already. A value given there is used as it is, and the rest are the model's times the factors. A model without a corner has a single one that changes nothing." \
     {
         {<name> {type str required 1 description {The corner's name. An estimate for an RC corner of the same name uses it by default}}}
-        {-resistance_scale {type double required 0 description {Multiplies every resistance (default 1)}}}
-        {-capacitance_scale {type double required 0 description {Multiplies every capacitance (default 1)}}}
+        {-resistance_scale {type double required 0 description {Multiplies every resistance that the block doesn't give (default 1)}}}
+        {-capacitance_scale {type double required 0 description {Multiplies every capacitance that the block doesn't give, to ground and coupling alike (default 1)}}}
+        {<block> {type str required 0 description {The commands that give the corner its own values, in braces}}}
         {-help {type flag required 0 description {Show this usage message and return immediately}}}
     }
 
