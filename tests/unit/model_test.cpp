@@ -60,8 +60,9 @@ namespace
 
         double ohms()
         {
+            const auto data = network(net);
             double total = 0.0;
-            for (const double value : network(net)->res_ohms)
+            for (const double value : data->res_ohms)
                 total += value;
             return total;
         }
