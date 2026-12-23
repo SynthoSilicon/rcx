@@ -1,0 +1,143 @@
+# rcx's CI: build and test on every push and pull request.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      coverage:
+        description: Report test coverage instead of the usual build and test
+        type: boolean
+        default: false
+
+concurrency:
+  # By event too: a push to main and the nightly run must not cancel each other.
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The `le` release used to install the project; le_project.toml pins Layout
+  # Engine itself.
+  LE_WHEEL: https://github.com/SynthoSilicon/layout_engine/releases/download/v0.3.1/layout_engine_le-0.3.1-py3-none-any.whl
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  # Parallel compile jobs for `le install` and `le test`. Layout Engine's
+  # generated database code is large: 4 jobs (the runner's CPUs) can exceed
+  # its 16 GB, and systemd-oomd stops the build.
+  LE_BUILD_JOBS: 2
+
+jobs:
+  build-test:
+    if: github.event_name != 'schedule' && !inputs.coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        # What `le doctor` asks for in a source build (GCC 13 is the runner's default).
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake bison swig tcl-dev libreadline-dev \
+            libboost-dev libtbb-dev zlib1g-dev libgl-dev \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+            python3-venv ccache
+
+      - name: Install le
+        run: pipx install "$LE_WHEEL"
+
+      - name: Cache Layout Engine downloads, build tree and ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.layout_engine/cache
+            .le
+            .ccache
+          key: le-${{ runner.os }}-${{ hashFiles('le_project.toml') }}-${{ github.sha }}
+          restore-keys: |
+            le-${{ runner.os }}-${{ hashFiles('le_project.toml') }}-
+
+      - name: Check the machine
+        run: le doctor
+
+      - name: Install the project
+        run: le install
+
+      - name: Test
+        run: le test rcx
+
+  # Line and branch coverage of rcx's own code by its tests, nightly or on
+  # demand: a table on the run's summary page, the full report as an artifact.
+  # No threshold; a failing test is named in the log and leaves a warning on
+  # the summary, not a failed job. Layout Engine's ENABLE_COVERAGE instruments
+  # extensions too, but needs Clang, so this is a build of its own.
+  coverage:
+    if: github.event_name == 'schedule' || inputs.coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake bison swig tcl-dev libreadline-dev \
+            libboost-dev libtbb-dev zlib1g-dev libgl-dev \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+            python3-venv clang-19 llvm-19 libclang-rt-19-dev
+
+      - name: Install le
+        run: pipx install "$LE_WHEEL"
+
+      - name: Set the project to build with coverage
+        run: |
+          sed -i 's|^type = "Release"$|type = "Debug"\ncmake_args = ["-DENABLE_COVERAGE=ON", "-DCMAKE_C_COMPILER=clang-19", "-DCMAKE_CXX_COMPILER=clang++-19", "-DLLVM_PROFDATA_EXE=/usr/bin/llvm-profdata-19", "-DLLVM_COV_EXE=/usr/bin/llvm-cov-19"]|' le_project.toml
+          grep -q ENABLE_COVERAGE le_project.toml
+
+      - name: Install the project
+        run: le install
+
+      - name: Test
+        id: test
+        continue-on-error: true
+        env:
+          # %4m: every process of a binary merges into up to four files.
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/.le/coverage/raw/%4m.profraw
+        run: le test rcx
+
+      - name: Report
+        env:
+          TESTS: ${{ steps.test.outcome }}
+        run: |
+          mkdir -p coverage
+          llvm-profdata-19 merge -sparse .le/coverage/raw/*.profraw -o .le/coverage/merged.profdata
+          # Layout Engine lists every instrumented binary; le builds only some.
+          objects=()
+          while read -r binary; do
+            if [[ -e "$binary" ]]; then objects+=(-object "$binary"); fi
+          done < .le/build/layout_engine/coverage/binaries.txt
+          common=(-instr-profile=.le/coverage/merged.profdata)
+          sources=(include src tcl)
+          llvm-cov-19 report "${objects[@]:1}" "${common[@]}" --show-branch-summary "${sources[@]}" > coverage/report.txt
+          llvm-cov-19 show "${objects[@]:1}" "${common[@]}" --show-branches=count --format=html --output-dir=coverage/html "${sources[@]}"
+          {
+            echo "## Test coverage"
+            echo
+            if [[ "$TESTS" != success ]]; then echo "**The tests failed, so these numbers may be low.**"; echo; fi
+            echo "| File | Lines run | Lines | Branches taken | Branches |"
+            echo "|---|--:|--:|--:|--:|"
+            awk 'NF == 13 && $2 ~ /^[0-9]+$/ { printf "| %s | %s | %s | %s | %s |\n", $1, $10, $8, $13, $11 }' coverage/report.txt
+          } | tee coverage/summary.md >> "$GITHUB_STEP_SUMMARY"
+          grep -q '^| TOTAL ' coverage/summary.md
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage
+          retention-days: 30

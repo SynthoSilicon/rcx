@@ -1,0 +1,764 @@
+#include "rcx/estimate.hpp"
+
+#include "rcx/network.hpp"
+#include "rcx/placed_pins.hpp"
+
+#include <le/parasitics.hpp>
+
+#include <oneapi/tbb/blocked_range.h>
+#include <oneapi/tbb/parallel_for.h>
+#include <oneapi/tbb/task_arena.h>
+
+#include <algorithm>
+#include <cassert>
+#include <map>
+#include <memory>
+#include <optional>
+#include <ranges>
+#include <unordered_map>
+#include <utility>
+
+namespace rcx
+{
+    namespace
+    {
+        using Flat = le::FlatConnectivity;
+        using Index = Flat::Index;
+
+        // Networks made at once are one entry in the change log, which tells
+        // a timer only that many changed. One by one each net is named, but
+        // the log holds 65,536 entries, so past a quarter of it there's
+        // nothing to gain.
+        constexpr std::size_t kMostNamed = 16384;
+
+        // What one net's network should be.
+        struct Wanted
+        {
+            enum class Kind
+            {
+                NONE,     // no network: removed, power, or fewer than two pins
+                UNPLACED, // no network: a cell on it isn't placed
+                NETWORK
+            } kind = Kind::NONE;
+            le::NetParasiticsData data{};
+            std::size_t shapeless_pins = 0, unplaced_ports = 0;
+            std::int64_t length = 0;
+        };
+
+        // An edit to make: with no `data` a deletion, with no `id` a creation.
+        struct Edit
+        {
+            Index net = 0;
+            le::NetParasiticsId id;
+            std::optional<le::NetParasiticsData> data;
+        };
+
+        struct Plan
+        {
+            Report report;
+            std::vector<le::NetParasiticsId> remove;
+            std::vector<Edit> write;
+            // The database it was made from.
+            std::uint64_t mutation_version = 0;
+            std::uint64_t sequence = 0;
+        };
+
+        // One estimate and what it needs to be brought up to date. Everything
+        // saved here comes from the database at change log sequence `sequence`:
+        //  - `wires` from the Technology, its Layers and Vias, and `options`;
+        //  - `pins` from the Placements, the cells' and blocks' Abstracts and
+        //    Layouts, the physical ports, and the netlist's leaves;
+        //  - `networks` from the corner's NetParasitics.
+        // Planner::find_changes() says how each kind of change reaches them.
+        struct Estimate
+        {
+            Options options;
+            le::DesignId design;
+            le::RcCornerId corner;
+
+            // The names the objects had at a change log sequence: read_db
+            // breaks the log, and then other objects may have the ids.
+            std::uint64_t seen = 0;
+            std::string design_name, corner_name;
+
+            struct Saved
+            {
+                std::uint64_t sequence = 0;
+                // The connectivity whose indices these are, at `version`. A
+                // rebuilt one is another object, and may have the same
+                // version. Never a shared_ptr: that makes every edit copy it.
+                std::weak_ptr<const Flat> connectivity;
+                std::uint64_t version = 0;
+                le::LayoutId layout;
+                Wires wires;
+                std::optional<PlacedPins> pins;
+                std::vector<le::NetParasiticsId> networks; // by net
+                std::unordered_map<le::NetParasiticsId, Index> network_nets;
+            };
+            std::optional<Saved> saved;
+        };
+
+        struct State
+        {
+            // By design and corner.
+            std::map<std::pair<le::DesignId, le::RcCornerId>, Estimate> estimates;
+        };
+
+        // What changed since an estimate was last brought up to date.
+        struct Changes
+        {
+            bool all = false;
+            std::vector<Index> nets;
+        };
+
+        bool same_network(const le::NetParasiticsData &a, const le::NetParasiticsData &b)
+        {
+            return a.net == b.net && a.source == b.source && a.node_count == b.node_count && a.node_pins == b.node_pins &&
+                   a.node_pin_index == b.node_pin_index && a.node_ports == b.node_ports && a.node_port_index == b.node_port_index &&
+                   a.node_x == b.node_x && a.node_y == b.node_y && a.node_names == b.node_names && a.res_a == b.res_a && a.res_b == b.res_b &&
+                   a.res_ohms == b.res_ohms && a.cap_node == b.cap_node && a.cap_farads == b.cap_farads && a.cc_node == b.cc_node &&
+                   a.cc_other == b.cc_other && a.cc_other_node == b.cc_other_node && a.cc_farads == b.cc_farads && a.c1 == b.c1 && a.r == b.r &&
+                   a.c2 == b.c2;
+        }
+
+        // Everything of a network, so that nothing of an edited one is left.
+        le::NetParasiticsChanges changes_to(const le::NetParasiticsData &data)
+        {
+            le::NetParasiticsChanges changes;
+            changes.net = data.net;
+            changes.source = data.source;
+            changes.node_count = data.node_count;
+            changes.node_pins = data.node_pins;
+            changes.node_pin_index = data.node_pin_index;
+            changes.node_ports = data.node_ports;
+            changes.node_port_index = data.node_port_index;
+            changes.node_x = data.node_x;
+            changes.node_y = data.node_y;
+            changes.node_names = data.node_names;
+            changes.res_a = data.res_a;
+            changes.res_b = data.res_b;
+            changes.res_ohms = data.res_ohms;
+            changes.cap_node = data.cap_node;
+            changes.cap_farads = data.cap_farads;
+            changes.cc_node = data.cc_node;
+            changes.cc_other = data.cc_other;
+            changes.cc_other_node = data.cc_other_node;
+            changes.cc_farads = data.cc_farads;
+            changes.clear_c1 = changes.clear_r = changes.clear_c2 = true;
+            return changes;
+        }
+
+        // The network a net should have, from the database alone.
+        Wanted want(const le::Root &root, const Flat &flat, const PlacedPins &pins, const Wires &wires, const Options &options,
+                    le::RcCornerId corner, Index net)
+        {
+            Wanted wanted;
+            const Flat::Net &flat_net = flat.nets()[net];
+            if (flat_net.removed || flat_net.supply)
+                return wanted;
+
+            // The net's pins, then its ports, each in an order that depends
+            // only on the database: the connectivity's own changes with edits.
+            struct Member
+            {
+                le::OccurrenceOf<le::PinId> pin;
+                le::OccurrenceOf<le::PortId> port;
+                std::optional<Terminal> at;
+            };
+            std::vector<Member> members;
+            members.reserve(flat.net_pins(net).size() + flat.net_ports(net).size());
+            for (const Index pin : flat.net_pins(net))
+            {
+                bool shapeless = false;
+                members.push_back({.pin = flat.pin_occurrence(pin), .port = {}, .at = pins.pin(root, flat, pin, shapeless)});
+                if (!members.back().at)
+                    return {.kind = Wanted::Kind::UNPLACED};
+                wanted.shapeless_pins += shapeless;
+            }
+            std::ranges::sort(members, {}, &Member::pin);
+            const std::size_t pin_count = members.size();
+            for (const Index port : flat.net_ports(net))
+                members.push_back({.pin = {}, .port = {.id = flat.ports()[port].port, .occurrence = {}}, .at = pins.port(port)});
+            std::ranges::sort(members.begin() + std::ptrdiff_t(pin_count), members.end(), {}, &Member::port);
+            const auto first = std::ranges::find_if(members, [](const Member &member) { return member.at.has_value(); });
+            if (members.size() < 2 || first == members.end())
+                return {};
+
+            std::vector<Terminal> terminals;
+            terminals.reserve(members.size());
+            for (const Member &member : members)
+            {
+                wanted.unplaced_ports += !member.at;
+                terminals.push_back(member.at.value_or(*first->at));
+            }
+            Network network = build_network(terminals, wires, options.max_segment_um);
+
+            wanted.kind = Wanted::Kind::NETWORK;
+            wanted.length = network.length;
+            le::NetParasiticsData &data = wanted.data;
+            data.rc_corner = corner;
+            data.net = flat.net_occurrence(net);
+            data.source = kSource;
+            data.node_count = int(network.nodes.size());
+            for (std::size_t i = 0; i < pin_count; ++i)
+                data.node_pins.push_back(std::move(members[i].pin));
+            for (std::size_t i = pin_count; i < members.size(); ++i)
+                data.node_ports.push_back(std::move(members[i].port));
+            const std::span<const std::uint32_t> nodes(network.terminal_nodes);
+            data.node_pin_index = nodes.first(pin_count);
+            data.node_port_index = nodes.subspan(pin_count);
+            std::vector<std::int64_t> x, y;
+            for (const le::Point &node : network.nodes)
+            {
+                x.push_back(node.x);
+                y.push_back(node.y);
+            }
+            data.node_x = x;
+            data.node_y = y;
+            data.res_a = network.res_a;
+            data.res_b = network.res_b;
+            data.res_ohms = network.ohms;
+            data.cap_node = network.cap_nodes;
+            data.cap_farads = network.farads;
+            assert(!le::edit::check_net_parasitics(root, data));
+            return wanted;
+        }
+
+        // The Schematic an occurrence starts from.
+        le::SchematicId top_of(const le::Root &root, const le::OccurrenceOf<le::NetId> &net)
+        {
+            if (!net.occurrence.empty())
+            {
+                const le::InstanceData *first = root.get_instance(net.occurrence.path.front());
+                return first ? first->schematic : le::SchematicId{};
+            }
+            const le::NetData *data = root.get_net(net.id);
+            return data ? data->schematic : le::SchematicId{};
+        }
+
+        // Works out an estimate's edits, bringing what it saves up to date.
+        class Planner
+        {
+        public:
+            Planner(const le::ext::ReadView &view, Estimate &estimate, const std::shared_ptr<const Flat> &flat, le::TechnologyId technology)
+                : view_(view), root_(view.root()), estimate_(estimate), connectivity_(flat), flat_(*flat), technology_(technology)
+            {
+            }
+
+            std::expected<Plan, std::string> plan()
+            {
+                std::expected<Wires, std::string> wires = read_wires(root_, technology_, estimate_.options);
+                if (!wires)
+                    return std::unexpected(wires.error());
+                Changes changes = find_changes(*wires);
+                if (changes.all)
+                {
+                    start_again(std::move(*wires));
+                    changes.nets.resize(flat_.nets().size());
+                    std::ranges::iota(changes.nets, Index(0));
+                }
+                Estimate::Saved &saved = *estimate_.saved;
+                std::ranges::sort(changes.nets);
+                changes.nets.erase(std::ranges::unique(changes.nets).begin(), changes.nets.end());
+                saved.networks.resize(flat_.nets().size());
+                saved.version = flat_.version();
+                saved.sequence = root_.change_log().end_sequence();
+
+                plan_.report.full = changes.all;
+                plan_.report.corner = estimate_.corner;
+                plan_.report.corner_name = root_.get_rc_corner(estimate_.corner)->name;
+                plan_.mutation_version = root_.mutation_version();
+                plan_.sequence = saved.sequence;
+                decide(changes.nets);
+                return std::move(plan_);
+            }
+
+        private:
+            // The nets to look at again. `all` when what changed isn't a few
+            // nets, or can't be told.
+            Changes find_changes(const Wires &wires)
+            {
+                const Changes everything{.all = true, .nets = {}};
+                if (!estimate_.saved)
+                    return everything;
+                Estimate::Saved &saved = *estimate_.saved;
+                const le::ChangeLog &log = root_.change_log();
+                const bool same_connectivity = !saved.connectivity.owner_before(connectivity_) && !connectivity_.owner_before(saved.connectivity);
+                if (!same_connectivity || !log.covers(saved.sequence) || saved.wires != wires)
+                    return everything;
+                const Flat::Changes netlist = flat_.changes_since(saved.version);
+                if (netlist.all)
+                    return everything;
+
+                Changes changes{.all = false, .nets = netlist.nets};
+                std::vector<Index> leaves;
+                saved.networks.resize(flat_.nets().size());
+                bool ports = false;
+                std::vector<le::ChangeLogEntry> entries;
+                log.for_each_since(saved.sequence, [&](const le::ChangeLogEntry &entry) { entries.push_back(entry); });
+                for (const le::ChangeLogEntry &entry : entries)
+                    if (!apply(entry, changes.nets, leaves, ports))
+                        return everything;
+
+                for (const Index leaf : leaves)
+                {
+                    const Flat::Leaf &data = flat_.leaves()[leaf];
+                    for (Index pin = data.first_pin; pin < data.first_pin + data.pin_count; ++pin)
+                        if (flat_.pins()[pin].net != Flat::none)
+                            changes.nets.push_back(flat_.pins()[pin].net);
+                }
+                if (ports)
+                {
+                    saved.pins->ports_changed(view_, flat_);
+                    for (const Flat::Port &port : flat_.ports())
+                        if (port.net != Flat::none)
+                            changes.nets.push_back(port.net);
+                }
+                return changes;
+            }
+
+            // What one change reaches. False: everything.
+            bool apply(const le::ChangeLogEntry &entry, std::vector<Index> &nets, std::vector<Index> &leaves, bool &ports)
+            {
+                Estimate::Saved &saved = *estimate_.saved;
+                const bool bulk = entry.op == le::ChangeOp::BULK;
+                switch (entry.klass)
+                {
+                    using enum le::ChangeKlass;
+                case Placement:
+                    return !bulk && saved.pins->placement_changed(view_, flat_, {entry.index, entry.generation}, leaves);
+                case Instance:
+                    // A new leaf, or its name, which tells its Placements
+                    // apart.
+                    if (bulk)
+                        return false;
+                    for (const Index leaf : saved.pins->leaves_of(root_, flat_, {entry.index, entry.generation}))
+                    {
+                        saved.pins->leaf_changed(view_, flat_, leaf);
+                        leaves.push_back(leaf);
+                    }
+                    return true;
+                case Pin:
+                    // Its name, which finds its shapes, isn't connectivity.
+                    if (bulk)
+                        return false;
+                    if (entry.parent.klass == Instance)
+                        for (const Index leaf : saved.pins->leaves_of(root_, flat_, {entry.parent.index, entry.parent.generation}))
+                            leaves.push_back(leaf);
+                    return true;
+                case NetParasitics:
+                    return !bulk && network_changed({entry.index, entry.generation}, nets);
+                case PhysicalPort:
+                case PhysicalPortSegment:
+                case Port:
+                    ports = true;
+                    return true;
+                case Shape:
+                    if (bulk)
+                        return false;
+                    if (entry.parent.klass == PhysicalPortSegment)
+                        ports = true;
+                    // A cell's pins or outline, or a block's die area.
+                    return entry.parent.klass != TerminalPort && entry.parent.klass != Abstract &&
+                           (entry.parent.klass != Layout || !saved.pins->has_blocks());
+                case Abstract:
+                case Terminal:
+                case TerminalPort:
+                case Layout:
+                    return false;
+                default:
+                    // The netlist's come through the connectivity, and the
+                    // Technology's through `wires`. A Design takes its
+                    // Abstract, Layout and Placements with it.
+                    return true;
+                }
+            }
+
+            // A NetParasitics that something else changed, or undo did.
+            bool network_changed(le::NetParasiticsId id, std::vector<Index> &nets)
+            {
+                Estimate::Saved &saved = *estimate_.saved;
+                if (const auto it = saved.network_nets.find(id); it != saved.network_nets.end())
+                {
+                    nets.push_back(it->second);
+                    // Unless it's another's by now.
+                    if (saved.networks[it->second] == id)
+                        saved.networks[it->second] = {};
+                    saved.network_nets.erase(it);
+                }
+                const le::NetParasiticsData *data = root_.get_net_parasitics(id);
+                if (!data || data->rc_corner != estimate_.corner)
+                    return true;
+                const Index net = flat_.net(data->net);
+                if (net == Flat::none)
+                    return !orphan(*data);
+                // Two for one net: read them all, to choose.
+                if (saved.networks[net].valid() && root_.get_net_parasitics(saved.networks[net]))
+                    return false;
+                nets.push_back(net);
+                keep_network(net, id);
+                return true;
+            }
+
+            // Whether a network of no net here is one that rcx left behind:
+            // its net is gone, and it isn't another design's.
+            bool orphan(const le::NetParasiticsData &data) const
+            {
+                const le::SchematicId of = top_of(root_, data.net);
+                return data.source == kSource && (of == root_.get_design_schematic(estimate_.design) || !root_.get_schematic(of));
+            }
+
+            void keep_network(Index net, le::NetParasiticsId id)
+            {
+                estimate_.saved->networks[net] = id;
+                estimate_.saved->network_nets.insert_or_assign(id, net);
+            }
+
+            void start_again(Wires wires)
+            {
+                Estimate::Saved &saved = estimate_.saved.emplace();
+                saved.connectivity = connectivity_;
+                saved.layout = root_.get_design_layout(estimate_.design);
+                saved.wires = std::move(wires);
+                saved.pins.emplace(view_, flat_, saved.layout, saved.wires);
+                saved.networks.resize(flat_.nets().size());
+                plan_.remove.clear();
+                for (const le::NetParasiticsId id : root_.get_rc_corner_net_parasitics(estimate_.corner))
+                {
+                    const le::NetParasiticsData &data = *root_.get_net_parasitics(id);
+                    const bool ours = data.source == kSource;
+                    const Index net = flat_.net(data.net);
+                    if (net == Flat::none || flat_.nets()[net].removed)
+                    {
+                        if (orphan(data))
+                            plan_.remove.push_back(id);
+                        continue;
+                    }
+                    // One network for each net: someone else's before rcx's,
+                    // else the newest.
+                    const le::NetParasiticsId have = saved.networks[net];
+                    if (have.valid())
+                    {
+                        const bool have_ours = root_.get_net_parasitics(have)->source == kSource;
+                        if (ours)
+                            plan_.remove.push_back(have_ours ? have : id);
+                        else if (have_ours)
+                            plan_.remove.push_back(have);
+                        if (ours && !have_ours)
+                            continue;
+                        saved.network_nets.erase(have);
+                    }
+                    keep_network(net, id);
+                }
+            }
+
+            // Compares what each net has with what it should.
+            void decide(const std::vector<Index> &nets)
+            {
+                const Estimate::Saved &saved = *estimate_.saved;
+                std::vector<Wanted> wanted(nets.size());
+                const auto one = [&](std::size_t i) {
+                    wanted[i] = want(root_, flat_, *saved.pins, saved.wires, estimate_.options, estimate_.corner, nets[i]);
+                    // Most are as they were: don't hold both.
+                    const le::NetParasiticsData *have = root_.get_net_parasitics(saved.networks[nets[i]]);
+                    if (have && wanted[i].kind == Wanted::Kind::NETWORK && same_network(*have, wanted[i].data))
+                        wanted[i].data = {};
+                };
+                // Isolated: while it waits, this thread must not start another
+                // task that wants the session's lock.
+                oneapi::tbb::this_task_arena::isolate([&] {
+                    oneapi::tbb::parallel_for(oneapi::tbb::blocked_range<std::size_t>(0, nets.size(), 64), [&](const auto &range) {
+                        for (std::size_t i = range.begin(); i != range.end(); ++i)
+                            one(i);
+                    });
+                });
+
+                Report &report = plan_.report;
+                report.nets = nets.size();
+                report.deleted = plan_.remove.size();
+                std::int64_t length = 0;
+                for (std::size_t i = 0; i < nets.size(); ++i)
+                {
+                    Wanted &want = wanted[i];
+                    const le::NetParasiticsId id = saved.networks[nets[i]];
+                    const le::NetParasiticsData *have = root_.get_net_parasitics(id);
+                    const bool ours = have && have->source == kSource;
+                    if (have && !ours && (!estimate_.options.replace || want.kind != Wanted::Kind::NETWORK))
+                    {
+                        ++report.kept;
+                        continue;
+                    }
+                    report.unplaced += want.kind == Wanted::Kind::UNPLACED;
+                    if (want.kind != Wanted::Kind::NETWORK)
+                    {
+                        if (have)
+                        {
+                            plan_.write.push_back({.net = nets[i], .id = id, .data = std::nullopt});
+                            ++report.deleted;
+                        }
+                        continue;
+                    }
+                    report.shapeless_pins += want.shapeless_pins;
+                    report.unplaced_ports += want.unplaced_ports;
+                    length += want.length;
+                    if (want.data.node_count == 0)
+                    {
+                        ++report.unchanged;
+                        continue;
+                    }
+                    ++(ours ? report.updated : have ? report.replaced : report.created);
+                    // Another source's is replaced by a new object: other
+                    // nets' coupling capacitances name nodes of the old one.
+                    if (have && !ours)
+                        plan_.remove.push_back(id);
+                    plan_.write.push_back({.net = nets[i], .id = ours ? id : le::NetParasiticsId{}, .data = std::move(want.data)});
+                }
+                report.wire_um = double(length) / saved.wires.dbu_per_um;
+                if (report.full && report.unplaced > 0)
+                    report.unlinked = std::size_t(std::ranges::count_if(root_.get_layout_placements(saved.layout), [&](le::PlacementId id) {
+                        const le::PlacementData &placement = *root_.get_placement(id);
+                        return !placement.instance.valid() && !placement.physical_only;
+                    }));
+            }
+
+            const le::ext::ReadView &view_;
+            const le::Root &root_;
+            Estimate &estimate_;
+            const std::shared_ptr<const Flat> &connectivity_;
+            const Flat &flat_;
+            le::TechnologyId technology_;
+            Plan plan_;
+        };
+
+        // Makes a plan's edits. The database is as the plan was made from.
+        std::expected<void, std::string> write(le::ext::WriteView &view, Estimate &estimate, Plan &plan)
+        {
+            Estimate::Saved &saved = *estimate.saved;
+            const auto forget = [&](Index net, le::NetParasiticsId id) {
+                saved.network_nets.erase(id);
+                if (saved.networks[net] == id)
+                    saved.networks[net] = {};
+            };
+            const auto keep = [&](Index net, le::NetParasiticsId id) {
+                saved.networks[net] = id;
+                saved.network_nets.insert_or_assign(id, net);
+            };
+            std::vector<le::NetParasiticsId> remove = std::move(plan.remove);
+            for (const le::NetParasiticsId id : remove)
+                if (const auto it = saved.network_nets.find(id); it != saved.network_nets.end())
+                    forget(Index(it->second), id);
+            for (const Edit &edit : plan.write)
+                if (!edit.data)
+                {
+                    remove.push_back(edit.id);
+                    forget(edit.net, edit.id);
+                }
+            if (!remove.empty())
+                if (const auto deleted = view.delete_net_parasitics_batch(remove); !deleted)
+                    return std::unexpected(deleted.error());
+
+            std::vector<Index> nets;
+            std::vector<le::NetParasiticsData> create;
+            for (Edit &edit : plan.write)
+            {
+                if (!edit.data)
+                    continue;
+                if (!edit.id.valid())
+                {
+                    nets.push_back(edit.net);
+                    create.push_back(std::move(*edit.data));
+                    continue;
+                }
+                if (const auto updated = view.update_net_parasitics(edit.id, changes_to(*edit.data)); !updated)
+                    return std::unexpected(updated.error());
+            }
+            if (create.size() > kMostNamed)
+            {
+                const auto ids = view.create_net_parasitics_batch(std::move(create));
+                if (!ids)
+                    return std::unexpected(ids.error());
+                for (std::size_t i = 0; i < nets.size(); ++i)
+                    keep(nets[i], (*ids)[i]);
+            }
+            else
+                for (std::size_t i = 0; i < nets.size(); ++i)
+                {
+                    const auto id = view.create_net_parasitics(std::move(create[i]));
+                    if (!id)
+                        return std::unexpected(id.error());
+                    keep(nets[i], *id);
+                }
+            // Its own edits are in what it saves already.
+            saved.sequence = view.root().change_log().end_sequence();
+            return {};
+        }
+
+        // The current one, else the only one: reading a file or an edit makes a
+        // Technology or Layout without making it the current one.
+        le::TechnologyId technology_of(const le::ext::ReadView &view)
+        {
+            const std::vector<le::TechnologyId> all = view.root().get_technology_ids();
+            return all.size() == 1 ? all.front() : view.current_technology();
+        }
+        le::LayoutId layout_of(const le::ext::ReadView &view)
+        {
+            const std::vector<le::LayoutId> all = view.root().get_layout_ids();
+            return all.size() == 1 ? all.front() : view.current_layout();
+        }
+
+        void see(const le::Root &root, Estimate &estimate)
+        {
+            estimate.seen = root.change_log().end_sequence();
+            estimate.design_name = root.get_design(estimate.design)->name;
+            estimate.corner_name = root.get_rc_corner(estimate.corner)->name;
+        }
+
+        // Whether an estimate's objects are all there.
+        bool alive(const le::Root &root, const Estimate &estimate)
+        {
+            const le::DesignData *design = root.get_design(estimate.design);
+            const le::RcCornerData *corner = root.get_rc_corner(estimate.corner);
+            if (!design || !corner || !root.get_layout(root.get_design_layout(estimate.design)) ||
+                !root.get_schematic(root.get_design_schematic(estimate.design)))
+                return false;
+            return root.change_log().covers(estimate.seen) || (design->name == estimate.design_name && corner->name == estimate.corner_name);
+        }
+
+        // Plans with the session locked for reading, so that the GUI keeps
+        // drawing, then writes; again if something was edited in between.
+        std::expected<Report, std::string> run(le::ext::ExtensionContext &ctx, Estimate &estimate)
+        {
+            while (true)
+            {
+                std::optional<Plan> plan;
+                {
+                    const le::ext::ReadView view = ctx.read();
+                    const auto flat = view.connectivity(estimate.design);
+                    if (!flat)
+                        return std::unexpected(flat.error());
+                    std::expected<Plan, std::string> made = Planner(view, estimate, *flat, technology_of(view)).plan();
+                    if (!made)
+                        return std::unexpected(made.error());
+                    plan = std::move(*made);
+                }
+                if (plan->write.empty() && plan->remove.empty())
+                    return plan->report;
+                le::ext::WriteView view = ctx.write();
+                if (view.root().mutation_version() != plan->mutation_version || view.root().change_log().end_sequence() != plan->sequence)
+                {
+                    estimate.saved.reset(); // it says the plan was carried out
+                    continue;
+                }
+                if (const auto written = write(view, estimate, *plan); !written)
+                {
+                    view.fail();
+                    estimate.saved.reset();
+                    return std::unexpected(written.error());
+                }
+                return plan->report;
+            }
+        }
+    }
+
+    std::expected<Report, std::string> estimate(le::ext::ExtensionContext &ctx, const Options &options, le::DesignId design)
+    {
+        return ctx.with_data<State>([&](State &state) -> std::expected<Report, std::string> {
+            Estimate estimate{.options = options, .design = design, .corner = {}, .design_name = {}, .corner_name = {}, .saved = std::nullopt};
+            std::string corner = options.corner;
+            {
+                const le::ext::ReadView view = ctx.read();
+                const le::Root &root = view.root();
+                if (!design.valid())
+                {
+                    const le::LayoutData *layout = root.get_layout(layout_of(view));
+                    if (!layout)
+                        return std::unexpected(root.get_layout_ids().empty() ? "there is no layout: read a placed DEF first"
+                                                                             : "there are several layouts and none is current: use current_layout");
+                    estimate.design = layout->design;
+                }
+                if (!root.get_layout(root.get_design_layout(estimate.design)))
+                    return std::unexpected("the design has no layout: read a placed DEF first");
+                if (corner.empty())
+                {
+                    const std::vector<le::RcCornerId> corners = root.get_rc_corner_ids();
+                    if (corners.size() > 1)
+                        return std::unexpected("there are several RC corners: name one");
+                    corner = corners.empty() ? "rcx" : root.get_rc_corner(corners.front())->name;
+                }
+                estimate.corner = root.get_rc_corner_by_name(corner);
+                // So that an error leaves no corner behind.
+                if (const auto read = read_wires(root, technology_of(view), options); !read)
+                    return std::unexpected(read.error());
+            }
+
+            le::ext::Transaction step = ctx.transaction("rcx_estimate");
+            if (!estimate.corner.valid())
+            {
+                le::ext::WriteView view = ctx.write();
+                const auto made = view.create_rc_corner({.name = corner});
+                if (!made)
+                {
+                    step.fail();
+                    return std::unexpected(made.error());
+                }
+                estimate.corner = *made;
+            }
+            std::expected<Report, std::string> report = run(ctx, estimate);
+            if (!report)
+            {
+                step.fail();
+                return report;
+            }
+            see(ctx.read().root(), estimate);
+            state.estimates.insert_or_assign({estimate.design, estimate.corner}, std::move(estimate));
+            return report;
+        });
+    }
+
+    std::expected<std::vector<Report>, std::string> update(le::ext::ExtensionContext &ctx)
+    {
+        return ctx.with_data<State>([&](State &state) -> std::expected<std::vector<Report>, std::string> {
+            std::vector<Estimate *> live;
+            {
+                const le::ext::ReadView view = ctx.read();
+                for (Estimate &estimate : state.estimates | std::views::values)
+                    if (alive(view.root(), estimate))
+                    {
+                        see(view.root(), estimate);
+                        live.push_back(&estimate);
+                    }
+                    else
+                        estimate.saved.reset();
+            }
+            if (live.empty())
+                return std::unexpected("there is no estimate to update: run rcx_estimate first");
+
+            std::vector<Report> reports;
+            le::ext::Transaction step = ctx.transaction("rcx_update");
+            for (Estimate *estimate : live)
+            {
+                std::expected<Report, std::string> report = run(ctx, *estimate);
+                if (!report)
+                {
+                    step.fail();
+                    return std::unexpected(report.error());
+                }
+                reports.push_back(std::move(*report));
+            }
+            return reports;
+        });
+    }
+
+    std::expected<Wires, std::string> wires(le::ext::ExtensionContext &ctx, const Options &options)
+    {
+        const le::ext::ReadView view = ctx.read();
+        return read_wires(view.root(), technology_of(view), options);
+    }
+}
+
+static_assert(LE_EXTENSION_API_VERSION == 1, "rcx was written against extension API 1");
+
+// Called once at startup.
+void le_ext_rcx_register(le::ext::Registry &)
+{
+}

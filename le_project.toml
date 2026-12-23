@@ -1,0 +1,19 @@
+# A Layout Engine project: `le install` builds Layout Engine with these
+# extensions into .le/, and `le shell` runs it.
+
+[project]
+name = "rcx"
+
+[layout_engine]
+github = "SynthoSilicon/layout_engine"
+# Unreleased features (NetParasitics, connectivity changes) are on main but
+# not yet in a release: pinned by commit.
+rev = "876664d22505c874f2e57db9fbcaf76cb2b28828"
+allow_unsigned = true
+
+[build]
+type = "Release"
+
+[extensions]
+# The extension is this repository's root, so dependents can pin it by GitHub rev.
+rcx = { path = "." }
