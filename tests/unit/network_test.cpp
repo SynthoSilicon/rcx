@@ -15,9 +15,13 @@ namespace
 {
     // Two pairs of layers above the pins' layer 0: 1 and 2 for branches below
     // 10 um, 3 and 4 above. 1000 dbu per micron.
-    Wires make_wires(double via = 5.0)
+    Wires make_wires(double via = 5.0, double via_farads = 0.0)
     {
-        Wires wires{.dbu_per_um = 1000.0, .layers = {}, .via_ohms = std::vector<double>(4, via), .pairs = {}};
+        Wires wires{.dbu_per_um = 1000.0,
+                    .layers = {},
+                    .via_ohms = std::vector<double>(4, via),
+                    .via_farads = std::vector<double>(4, via_farads),
+                    .pairs = {}};
         for (int i = 0; i < 5; ++i)
             wires.layers.push_back({.name = "M" + std::to_string(i), .width_um = 0.1, .ohms = i < 3 ? 2.0 : 0.5, .farads = i < 3 ? 1e-16 : 2e-16});
         wires.pairs = {{.horizontal = 1, .vertical = 2, .min_length = 0}, {.horizontal = 3, .vertical = 4, .min_length = 10000}};
@@ -106,6 +110,25 @@ TEST(Network, ViasWithNoResistanceAddNoNodes)
     const Network network = build_network(terminals, make_wires(0.0), 50.0);
     EXPECT_EQ(network.nodes.size(), 3u);
     EXPECT_DOUBLE_EQ(sum(network.ohms), 10.0);
+}
+
+TEST(Network, AViasCapacitanceIsOnItsTwoEnds)
+{
+    const std::vector<Terminal> terminals{{{0, 0}, 0}, {{12000, 0}, 0}};
+    const Network network = build_network(terminals, make_wires(5.0, 1e-17), 50.0);
+    // 12 um on layer 3, with three vias down to each pin.
+    std::map<std::uint32_t, double> farads;
+    for (std::size_t i = 0; i < network.farads.size(); ++i)
+        farads[network.cap_nodes[i]] += network.farads[i];
+    ASSERT_EQ(farads.size(), network.nodes.size());
+    EXPECT_NEAR(farads[network.terminal_nodes[0]], 1.5e-17, 1e-30);
+    EXPECT_NEAR(farads[network.terminal_nodes[1]], 1.5e-17, 1e-30);
+    EXPECT_NEAR(sum(network.farads), 24e-16 + 6e-17, 1e-28);
+
+    // With no resistance there's one node for the pin and its vias.
+    const Network merged = build_network(terminals, make_wires(0.0, 1e-17), 50.0);
+    EXPECT_EQ(merged.nodes.size(), 2u);
+    EXPECT_NEAR(sum(merged.farads), 24e-16 + 6e-17, 1e-28);
 }
 
 TEST(Network, TheOrderOfThePinsDoesNotMatter)

@@ -6,15 +6,28 @@
 #include <le/extension_tcl.hpp>
 
 #include <cstdlib>
+#include <expected>
 #include <format>
+#include <map>
+#include <optional>
 #include <string>
 #include <utility>
 
 namespace
 {
+    // What a number in a model file is multiplied by.
+    struct Units
+    {
+        double um, ohms, femtofarads;
+    };
+
     // Per session, never in statics.
     struct Buffers
     {
+        // The model that an rcx_model block is making.
+        std::optional<rcx::Model> model;
+        std::optional<Units> units;
+
         std::string result;     // what the command returns
         std::string last_error; // why it failed
         std::string messages;   // what it prints
@@ -26,6 +39,20 @@ namespace
     {
         ctx.data<Buffers>().last_error = std::move(error);
         return 1;
+    }
+
+    // Adds to the model of the block this is called in. `add` gets the model
+    // and its units, and says what's wrong.
+    int add_to_model(auto add)
+    {
+        le::ext::ExtensionContext ctx = context();
+        Buffers &buffers = ctx.data<Buffers>();
+        if (!buffers.model)
+            return fail(ctx, "only works in an rcx_model block");
+        if (!buffers.units)
+            return fail(ctx, "comes after rcx_units, which gives the units");
+        const std::expected<void, std::string> added = add(*buffers.model, *buffers.units);
+        return added ? 0 : fail(ctx, added.error());
     }
 
     // Numbers separated by spaces, which the proc has checked: infinite ones
@@ -42,10 +69,15 @@ namespace
         }
     }
 
+    std::string model_name(const std::string &model, const std::string &corner)
+    {
+        return corner.empty() ? "model " + model : std::format("model {} at {}", model, corner);
+    }
+
     std::string describe(const rcx::Report &report)
     {
-        std::string text = std::format("rcx: RC corner {}, {}{} net{}: {} made, {} changed, {} the same", report.corner_name,
-                                       report.full ? "all " : "", report.nets, report.nets == 1 ? "" : "s", report.created, report.updated,
+        std::string text = std::format("rcx: RC corner {}, {}{}{} net{}: {} made, {} changed, {} the same", report.corner_name,
+                                       report.model.empty() ? "" : model_name(report.model, report.model_corner) + ", ", report.full ? "all " : "", report.nets, report.nets == 1 ? "" : "s", report.created, report.updated,
                                        report.unchanged);
         const auto add = [&](std::size_t count, const char *what) {
             if (count > 0)
@@ -67,7 +99,8 @@ namespace
     }
 }
 
-int rcx_estimate_cmd(const char *corner, const char *min_layer, const char *max_layer, const char *pair_lengths, double max_segment, int replace)
+int rcx_estimate_cmd(const char *corner, const char *model, const char *model_corner, const char *min_layer, const char *max_layer,
+                     const char *pair_lengths, double max_segment, int replace)
 {
     le::ext::ExtensionContext ctx = context();
     const auto report = rcx::estimate(ctx, {.corner = corner,
@@ -75,6 +108,8 @@ int rcx_estimate_cmd(const char *corner, const char *min_layer, const char *max_
                                             .max_layer = max_layer,
                                             .pair_lengths_um = numbers(pair_lengths),
                                             .max_segment_um = max_segment,
+                                            .model = model,
+                                            .model_corner = model_corner,
                                             .replace = replace != 0});
     if (!report)
         return fail(ctx, report.error());
@@ -102,14 +137,18 @@ int rcx_update_cmd()
     return 0;
 }
 
-int rcx_report_layers_cmd(const char *min_layer, const char *max_layer, const char *pair_lengths)
+int rcx_report_layers_cmd(const char *model, const char *model_corner, const char *min_layer, const char *max_layer, const char *pair_lengths)
 {
     le::ext::ExtensionContext ctx = context();
-    const auto wires = rcx::wires(ctx, {.min_layer = min_layer, .max_layer = max_layer, .pair_lengths_um = numbers(pair_lengths)});
+    const auto wires = rcx::wires(ctx, {.min_layer = min_layer,
+                                        .max_layer = max_layer,
+                                        .pair_lengths_um = numbers(pair_lengths),
+                                        .model = model,
+                                        .model_corner = model_corner});
     if (!wires)
         return fail(ctx, wires.error());
-    std::string text = std::format("{:<12} {:<10} {:>10} {:>12} {:>12} {:>10}  {}\n", "Layer", "Direction", "Width um", "Ohm/um", "fF/um", "Via ohm",
-                                   "Branches");
+    std::string text = std::format("{:<12} {:<10} {:>10} {:>12} {:>12} {:>10} {:>10}  {}\n", "Layer", "Direction", "Width um", "Ohm/um", "fF/um",
+                                   "Via ohm", "Via fF", "Branches");
     for (std::size_t i = 0; i < wires->layers.size(); ++i)
     {
         const rcx::WireLayer &layer = wires->layers[i];
@@ -124,10 +163,90 @@ int rcx_report_layers_cmd(const char *min_layer, const char *max_layer, const ch
                            : std::format("{:g} to {:g} um", from, double(wires->pairs[pair + 1].min_length) / wires->dbu_per_um);
         }
         const char *direction = layer.direction == le::RoutingDirection::H ? "horizontal" : layer.direction == le::RoutingDirection::V ? "vertical" : "-";
-        text += std::format("{:<12} {:<10} {:>10.4g} {:>12.4g} {:>12.4g} {:>10}  {}\n", layer.name, direction, layer.width_um, layer.ohms,
-                            layer.farads * 1e15, i < wires->via_ohms.size() ? std::format("{:.4g}", wires->via_ohms[i]) : "-", branches);
+        const bool top = i >= wires->via_ohms.size();
+        text += std::format("{:<12} {:<10} {:>10.4g} {:>12.4g} {:>12.4g} {:>10} {:>10}  {}\n", layer.name, direction, layer.width_um, layer.ohms,
+                            layer.farads * 1e15, top ? "-" : std::format("{:.4g}", wires->via_ohms[i]),
+                            top ? "-" : std::format("{:.4g}", wires->via_farads[i] * 1e15), branches);
     }
     ctx.data<Buffers>().messages = std::move(text);
+    return 0;
+}
+
+int rcx_begin_model_cmd(const char *name)
+{
+    le::ext::ExtensionContext ctx = context();
+    Buffers &buffers = ctx.data<Buffers>();
+    if (buffers.model)
+        return fail(ctx, std::format("is inside the block of model {}", buffers.model->name));
+    if (!*name)
+        return fail(ctx, "a model needs a name");
+    buffers.model = rcx::Model{.name = name, .layers = {}, .vias = {}, .corners = {}};
+    buffers.units.reset();
+    return 0;
+}
+
+int rcx_model_units_cmd(const char *length, const char *resistance, const char *capacitance)
+{
+    static const std::map<std::string, double, std::less<>> kMicrons{{"um", 1.0}, {"nm", 1e-3}}, kOhms{{"ohm", 1.0}, {"kohm", 1e3}},
+        kFemtofarads{{"F", 1e15}, {"pF", 1e3}, {"fF", 1.0}, {"aF", 1e-3}};
+    le::ext::ExtensionContext ctx = context();
+    Buffers &buffers = ctx.data<Buffers>();
+    if (!buffers.model)
+        return fail(ctx, "only works in an rcx_model block");
+    if (buffers.units)
+        return fail(ctx, "the units are given already");
+    const auto um = kMicrons.find(length), ohms = kOhms.find(resistance), femtofarads = kFemtofarads.find(capacitance);
+    if (um == kMicrons.end())
+        return fail(ctx, std::format("-length is um or nm, not {}", length));
+    if (ohms == kOhms.end())
+        return fail(ctx, std::format("-resistance is ohm or kohm, not {}", resistance));
+    if (femtofarads == kFemtofarads.end())
+        return fail(ctx, std::format("-capacitance is F, pF, fF or aF, not {}", capacitance));
+    buffers.units = Units{.um = um->second, .ohms = ohms->second, .femtofarads = femtofarads->second};
+    return 0;
+}
+
+int rcx_model_layer_cmd(const char *name, double width, double resistance, double capacitance)
+{
+    return add_to_model([&](rcx::Model &model, const Units &units) {
+        return rcx::add_layer(model, {.name = name,
+                                 .width_um = width * units.um,
+                                 .ohms = resistance * units.ohms / units.um,
+                                 .femtofarads = capacitance * units.femtofarads / units.um});
+    });
+}
+
+int rcx_model_via_cmd(const char *name, double resistance, double capacitance)
+{
+    return add_to_model([&](rcx::Model &model, const Units &units) {
+        return rcx::add_via(model, {.name = name, .ohms = resistance * units.ohms, .femtofarads = capacitance * units.femtofarads});
+    });
+}
+
+int rcx_model_corner_cmd(const char *name, double resistance_scale, double capacitance_scale)
+{
+    return add_to_model([&](rcx::Model &model, const Units &) {
+        return rcx::add_corner(model, {.name = name, .resistance_scale = resistance_scale, .capacitance_scale = capacitance_scale});
+    });
+}
+
+int rcx_end_model_cmd(int keep)
+{
+    le::ext::ExtensionContext ctx = context();
+    std::optional<rcx::Model> model = std::exchange(ctx.data<Buffers>().model, std::nullopt);
+    if (!keep || !model)
+        return 0;
+    const auto kept = rcx::set_model(ctx, std::move(*model));
+    return kept ? 0 : fail(ctx, kept.error());
+}
+
+int rcx_model_text_cmd(const char *name)
+{
+    le::ext::ExtensionContext ctx = context();
+    const auto model = rcx::get_model(ctx, name);
+    if (!model)
+        return fail(ctx, model.error());
+    ctx.data<Buffers>().result = rcx::to_tcl(*model);
     return 0;
 }
 

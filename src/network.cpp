@@ -115,19 +115,26 @@ namespace rcx
                 junction_nodes_.reserve(junctions_.size());
                 for (std::size_t i = 0; i < junctions_.size(); ++i)
                 {
-                    double ohms = 0.0;
+                    double ohms = 0.0, farads = 0.0;
                     const bool same_point = i > 0 && junctions_[i - 1].point == junctions_[i].point;
                     if (same_point)
                         for (std::uint32_t layer = junctions_[i - 1].layer; layer < junctions_[i].layer; ++layer)
+                        {
                             ohms += wires_.via_ohms[layer];
+                            farads += wires_.via_farads[layer];
+                        }
                     if (same_point && ohms <= 0.0)
                     {
                         junction_nodes_.push_back(junction_nodes_.back());
+                        farads_[junction_nodes_.back()] += farads;
                         continue;
                     }
                     junction_nodes_.push_back(add_node(points_[junctions_[i].point]));
-                    if (same_point)
-                        add_resistor(junction_nodes_[i - 1], junction_nodes_[i], ohms);
+                    if (!same_point)
+                        continue;
+                    add_resistor(junction_nodes_[i - 1], junction_nodes_[i], ohms);
+                    farads_[junction_nodes_[i - 1]] += farads / 2.0;
+                    farads_[junction_nodes_[i]] += farads / 2.0;
                 }
                 for (std::size_t i = 0; i < terminals_.size(); ++i)
                     out_.terminal_nodes.push_back(node_at(terminal_points_[i], terminals_[i].layer));

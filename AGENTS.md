@@ -402,12 +402,14 @@ Two extensions can't depend on each other.
 ## This extension
 
 rcx writes RC estimates of placed designs as the core's `NetParasitics`.
-`docs/ESTIMATES.md` says how, for users.
+`docs/ESTIMATES.md` and `docs/MODEL_FILES.md` say how, for users.
 
-- **Files:** `steiner` (a tree over points), `wires` (R and C from the LEF,
-  and the layer pairs), `network` (one net's RC from its terminals),
+- **Files:** `steiner` (a tree over points), `model` (a process's R and C, kept
+  by name for the session), `wires` (R and C from the LEF or a model, and the
+  layer pairs), `network` (one net's RC from its terminals),
   `placed_pins` (where pins are), `estimate` (which nets to do, comparing with
-  what's there, writing). The first three know nothing of sessions.
+  what's there, writing). `steiner`, `wires` and `network` know nothing of
+  sessions.
 - **No mutation listener.** An edit a listener makes isn't reported to other
   extensions' listeners, so a timer wouldn't hear of it. `update()` reads the
   change log and the connectivity's changes instead.
@@ -416,6 +418,8 @@ rcx writes RC estimates of placed designs as the core's `NetParasitics`.
   handle a change to each. When you save something new, add a test to
   `tests/unit/update_test.cpp` that changes only that and checks
   `Chip::update()`, which compares with an estimate that has nothing saved.
+- **A model's values** reach an estimate only through `Wires`, which every run
+  reads again and compares, so a changed model needs no other rule.
 - **Never keep a `FlatConnectivity`** past the view: its next edit would copy
   it. The `weak_ptr` tells whether it's the same one, as a version alone
   can't.

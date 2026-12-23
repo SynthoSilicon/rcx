@@ -2,8 +2,16 @@
 # raises its error, prints what it says and registers its help.
 
 namespace eval rcx {
-    # The flags that choose layers, and their defaults: rcx::Options.
-    variable layer_defaults {-min_layer {} -max_layer {} -pair_lengths {15 120}}
+    # The flags that choose layers and their R and C, and their defaults:
+    # rcx::Options.
+    variable layer_defaults {-model {} -model_corner {} -min_layer {} -max_layer {} -pair_lengths {15 120}}
+}
+
+# Makes the calling command return its usage if `arguments` ask for help.
+proc rcx::_help {command arguments} {
+    if {"-help" in $arguments} {
+        return -level 2 [dict get $::command_help $command usage]
+    }
 }
 
 # Reads `args` over `defaults`, a list of flags and values. A flag in `switches`
@@ -28,10 +36,15 @@ proc rcx::_options {command arguments defaults {switches {}}} {
     return $options
 }
 
+# Whether a value is a number, and not NaN, which `string is double` lets by.
+proc rcx::_is_number {value} {
+    return [expr {![catch {expr {$value + 0.0}}]}]
+}
+
 # The lengths as rcx's C++ reads them.
 proc rcx::_lengths {command lengths} {
     foreach length $lengths {
-        if {![string is double -strict $length]} {
+        if {![rcx::_is_number $length]} {
             error "$command: -pair_lengths takes a list of lengths in microns, got \"$length\""
         }
     }
@@ -54,25 +67,76 @@ proc rcx::_finish {command status} {
     puts -nonewline [rcx_last_messages_cmd]
 }
 
-proc rcx_estimate {args} {
-    set usage "rcx_estimate \[-help\] \[-rc_corner name\] \[-min_layer layer\] \[-max_layer layer\] \[-pair_lengths lengths\] \[-max_segment um\] \[-replace\]"
-    if {[lsearch -exact $args "-help"] >= 0} {
-        return "$usage - Estimates the RC of every net of the current layout"
+# Where an rcx_model block's error is, by the line of its command: in the file
+# if the block is written out there, else in the block. `frame` is the
+# rcx_model command's, `how` are the error's return options.
+proc rcx::_error_line {frame block how} {
+    if {![regexp {.*\("uplevel" body line (\d+)\)} [dict get $how -errorinfo] -> line]} {
+        return ""
     }
+    set text [expr {[dict get $frame type] eq "source" ? [dict get $frame cmd] : ""}]
+    # Tcl joins lines that end in a backslash, so the block has fewer.
+    if {[string first $block [regsub -all {\\\n[ \t]*} $text " "]] < 0} {
+        return "line $line of the block: "
+    }
+    set at [dict get $frame line]
+    foreach part [split $text "\n"] {
+        if {$line == 1} {
+            break
+        }
+        incr at
+        if {![string match {*\\} $part]} {
+            incr line -1
+        }
+    }
+    return "[file tail [dict get $frame file]] line $at: "
+}
+
+# Carries out a command of an rcx_model block, called from its own proc.
+# `kind` is what it adds, by the name that starts its arguments, or `units`.
+# A flag whose default is empty has to be given.
+proc rcx::_model_command {command kind arguments defaults} {
+    set values {}
+    if {$kind ne "units"} {
+        set arguments [lassign $arguments name]
+        if {$name eq "" || [string match -* $name]} {
+            error "$command: needs the $kind's name first"
+        }
+        append command " $name"
+        lappend values [rcx::_name [expr {$kind eq "corner" ? "rc_corner" : "layer"}] $name]
+    }
+    dict for {flag value} [rcx::_options $command $arguments $defaults] {
+        if {$value eq ""} {
+            error "$command: needs $flag"
+        }
+        if {$kind ne "units" && ![rcx::_is_number $value]} {
+            error "$command: $flag takes a number, got \"$value\""
+        }
+        lappend values $value
+    }
+    if {[rcx_model_${kind}_cmd {*}$values] != 0} {
+        error "$command: [rcx_last_error_cmd]"
+    }
+}
+
+proc rcx_estimate {args} {
+    rcx::_help rcx_estimate $args
     set options [rcx::_options rcx_estimate $args [concat {-rc_corner {} -max_segment 50} $rcx::layer_defaults] {-replace}]
     dict with options {}
-    if {![string is double -strict ${-max_segment}]} {
+    if {![rcx::_is_number ${-max_segment}]} {
         error "rcx_estimate: -max_segment takes a length in microns, got \"${-max_segment}\""
     }
-    rcx::_finish rcx_estimate [rcx_estimate_cmd [rcx::_name rc_corner ${-rc_corner}] [rcx::_name layer ${-min_layer}] \
-        [rcx::_name layer ${-max_layer}] [rcx::_lengths rcx_estimate ${-pair_lengths}] ${-max_segment} ${-replace}]
+    rcx::_finish rcx_estimate [rcx_estimate_cmd [rcx::_name rc_corner ${-rc_corner}] ${-model} ${-model_corner} \
+        [rcx::_name layer ${-min_layer}] [rcx::_name layer ${-max_layer}] [rcx::_lengths rcx_estimate ${-pair_lengths}] ${-max_segment} ${-replace}]
     return [rcx_last_result_cmd]
 }
 register_command_help rcx_estimate \
-    "rcx_estimate \[-help\] \[-rc_corner name\] \[-min_layer layer\] \[-max_layer layer\] \[-pair_lengths lengths\] \[-max_segment um\] \[-replace\]" \
-    "Estimates the RC of every signal net of the current layout, or the only one, from where its cells are placed, before routing: a short wire tree over the net's pins, with the resistance and capacitance the LEF gives its layers and vias. Writes a net_parasitics object for each net at an RC corner, which a timer such as sta reads, and returns the corner's token. One undo step. Nets that already have the right RC are left alone, as are nets whose RC came from something else, such as SPEF. rcx_update brings it up to date after an edit. Docs: ESTIMATES.md." \
+    "rcx_estimate \[-help\] \[-rc_corner name\] \[-model name\] \[-model_corner name\] \[-min_layer layer\] \[-max_layer layer\] \[-pair_lengths lengths\] \[-max_segment um\] \[-replace\] - Estimates the RC of every net of the current layout" \
+    "Estimates the RC of every signal net of the current layout, or the only one, from where its cells are placed, before routing: a short wire tree over the net's pins, with the resistance and capacitance that the LEF, or a model made with rcx_model, gives its layers and vias. Writes a net_parasitics object for each net at an RC corner, which a timer such as sta reads, and returns the corner's token. One undo step. Nets that already have the right RC are left alone, as are nets whose RC came from something else, such as SPEF. rcx_update brings it up to date after an edit. Docs: ESTIMATES.md." \
     {
         {-rc_corner {type str required 0 description {The RC corner to write to, by name or token, made if there is none (default: the only one, or a new one called rcx)}}}
+        {-model {type str required 0 description {The model to take R and C from, made with rcx_model (default: the LEF's values)}}}
+        {-model_corner {type str required 0 description {The model's corner (default: the one with the RC corner's name, or the model's only one)}}}
         {-min_layer {type str required 0 description {The lowest routing layer to put wires on (default: the second)}}}
         {-max_layer {type str required 0 description {The highest routing layer to put wires on (default: the third from the top, as the top two are taken to be for power, or the top one of four or fewer)}}}
         {-pair_lengths {type str required 0 description {Wires go on pairs of layers, one horizontal and one vertical. A branch of a net's tree this long, in microns, or longer goes on the next pair up: a rising list, one length for each pair after the first (default {15 120})}}}
@@ -82,36 +146,160 @@ register_command_help rcx_estimate \
     }
 
 proc rcx_update {args} {
-    if {[lsearch -exact $args "-help"] >= 0} {
-        return "rcx_update \[-help\] - Brings the RC estimates up to date after edits"
-    }
+    rcx::_help rcx_update $args
     rcx::_options rcx_update $args {}
     rcx::_finish rcx_update [rcx_update_cmd]
     return [rcx_last_result_cmd]
 }
 register_command_help rcx_update \
-    "rcx_update \[-help\]" \
-    "Brings every estimate made with rcx_estimate in this session up to date, with the options it was made with. Only the nets that an edit reached are estimated again: those with a cell that moved, was swapped or was reconnected. The result is the same as running rcx_estimate again. One undo step. Returns how many nets' RC changed." \
+    "rcx_update \[-help\] - Brings the RC estimates up to date after edits" \
+    "Brings every estimate made with rcx_estimate in this session up to date, with the options it was made with, and its model as it is now. Only the nets that an edit reached are estimated again: those with a cell that moved, was swapped or was reconnected, or every net if the model or the layers changed. The result is the same as running rcx_estimate again. One undo step. Returns how many nets' RC changed." \
     {
         {-help {type flag required 0 description {Show this usage message and return immediately}}}
     }
 
 proc rcx_report_layers {args} {
-    if {[lsearch -exact $args "-help"] >= 0} {
-        return "rcx_report_layers \[-help\] \[-min_layer layer\] \[-max_layer layer\] \[-pair_lengths lengths\] - Prints the R and C of the layers rcx_estimate uses"
-    }
+    rcx::_help rcx_report_layers $args
     set options [rcx::_options rcx_report_layers $args $rcx::layer_defaults]
     dict with options {}
-    rcx::_finish rcx_report_layers [rcx_report_layers_cmd [rcx::_name layer ${-min_layer}] [rcx::_name layer ${-max_layer}] \
-        [rcx::_lengths rcx_report_layers ${-pair_lengths}]]
+    rcx::_finish rcx_report_layers [rcx_report_layers_cmd ${-model} ${-model_corner} [rcx::_name layer ${-min_layer}] \
+        [rcx::_name layer ${-max_layer}] [rcx::_lengths rcx_report_layers ${-pair_lengths}]]
     return
 }
 register_command_help rcx_report_layers \
-    "rcx_report_layers \[-help\] \[-min_layer layer\] \[-max_layer layer\] \[-pair_lengths lengths\]" \
-    "Prints each routing layer's width, resistance and capacitance per micron at that width, the resistance of a via to the layer above, and the lengths of the branches that rcx_estimate, given the same options, puts on it." \
+    "rcx_report_layers \[-help\] \[-model name\] \[-model_corner name\] \[-min_layer layer\] \[-max_layer layer\] \[-pair_lengths lengths\] - Prints the R and C of the layers rcx_estimate uses" \
+    "Prints each routing layer's width, resistance and capacitance per micron at that width, the resistance and capacitance of a via to the layer above, and the lengths of the branches that rcx_estimate, given the same options, puts on it." \
     {
+        {-model {type str required 0 description {As for rcx_estimate}}}
+        {-model_corner {type str required 0 description {As for rcx_estimate, but needed if the model has several}}}
         {-min_layer {type str required 0 description {As for rcx_estimate}}}
         {-max_layer {type str required 0 description {As for rcx_estimate}}}
         {-pair_lengths {type str required 0 description {As for rcx_estimate}}}
+        {-help {type flag required 0 description {Show this usage message and return immediately}}}
+    }
+
+# --- Models ---
+
+proc rcx_model {args} {
+    rcx::_help rcx_model $args
+    if {[llength $args] != 2} {
+        error "rcx_model: takes a name and a block in braces"
+    }
+    lassign $args name block
+    if {[rcx_begin_model_cmd $name] != 0} {
+        error "rcx_model $name: [rcx_last_error_cmd]"
+    }
+    # Tcl has no frame for a caller that isn't a script, such as `after`.
+    if {[catch {info frame -1} frame]} {
+        set frame {type eval}
+    }
+    set code [catch {uplevel 1 $block} message how]
+    if {$code == 1} {
+        rcx_end_model_cmd 0
+        return -code error -errorinfo [dict get $how -errorinfo] -errorcode [dict get $how -errorcode] \
+            "rcx_model $name: [rcx::_error_line $frame $block $how]$message"
+    }
+    if {$code != 0} {
+        rcx_end_model_cmd 0
+        error "rcx_model $name: a return, break or continue ended the block early"
+    }
+    if {[rcx_end_model_cmd 1] != 0} {
+        error "rcx_model $name: [rcx_last_error_cmd]"
+    }
+    return $name
+}
+register_command_help rcx_model \
+    "rcx_model \[-help\] <name> <block> - Makes a model of a process's R and C, for rcx_estimate -model" \
+    "Makes a model of a process: the resistance and capacitance of its wires and vias, and what its corners scale them by. The block is Tcl, run where the command is, with four more commands: rcx_units, first, then rcx_layer, rcx_via and rcx_corner. Every value is checked, and a model is only made if all are right: after an error, one of this name made before is still there. Otherwise it takes that one's place, and rcx_update brings the estimates made with it up to date. A model lasts as long as the session, isn't saved with the database, and isn't an undo step. Returns the name. Docs: MODEL_FILES.md." \
+    {
+        {<name> {type str required 1 description {The model's name}}}
+        {<block> {type str required 1 description {The commands that make it, in braces}}}
+        {-help {type flag required 0 description {Show this usage message and return immediately}}}
+    }
+
+proc rcx_units {args} {
+    rcx::_help rcx_units $args
+    rcx::_model_command rcx_units units $args {-length {} -resistance {} -capacitance {}}
+}
+register_command_help rcx_units \
+    "rcx_units \[-help\] -length <unit> -resistance <unit> -capacitance <unit> - Gives the units of a model's numbers" \
+    "In an rcx_model block: the units of all the numbers in it. The first command of the block, given once." \
+    {
+        {-length {type str required 1 description {um or nm, for widths and for what resistance and capacitance are per}}}
+        {-resistance {type str required 1 description {ohm or kohm}}}
+        {-capacitance {type str required 1 description {F, pF, fF or aF}}}
+        {-help {type flag required 0 description {Show this usage message and return immediately}}}
+    }
+
+proc rcx_layer {args} {
+    rcx::_help rcx_layer $args
+    rcx::_model_command rcx_layer layer $args {-width {} -resistance {} -capacitance {}}
+}
+register_command_help rcx_layer \
+    "rcx_layer \[-help\] <name> -width <length> -resistance <value> -capacitance <value> - Gives a model the R and C of a routing layer's wires" \
+    "In an rcx_model block: the resistance and capacitance of a routing layer's wires, for each unit of their length. The capacitance is all of a wire's: to the ground and to its neighbours." \
+    {
+        {<name> {type str required 1 description {The routing layer, as the LEF calls it}}}
+        {-width {type double required 1 description {The width of the wires that the values are for. An estimate checks that it's the layer's WIDTH in the LEF}}}
+        {-resistance {type double required 1 description {Resistance per unit of length, not per square}}}
+        {-capacitance {type double required 1 description {Capacitance per unit of length}}}
+        {-help {type flag required 0 description {Show this usage message and return immediately}}}
+    }
+
+proc rcx_via {args} {
+    rcx::_help rcx_via $args
+    rcx::_model_command rcx_via via $args {-resistance {} -capacitance 0}
+}
+register_command_help rcx_via \
+    "rcx_via \[-help\] <cut_layer> -resistance <value> \[-capacitance <value>\] - Gives a model the R and C of a via" \
+    "In an rcx_model block: the resistance and capacitance of one via." \
+    {
+        {<cut_layer> {type str required 1 description {The cut layer it goes through, as the LEF calls it}}}
+        {-resistance {type double required 1 description {Resistance of one via}}}
+        {-capacitance {type double required 0 description {Capacitance of one via, on top of its wires' (default 0)}}}
+        {-help {type flag required 0 description {Show this usage message and return immediately}}}
+    }
+
+proc rcx_corner {args} {
+    rcx::_help rcx_corner $args
+    rcx::_model_command rcx_corner corner $args {-resistance_scale 1 -capacitance_scale 1}
+}
+register_command_help rcx_corner \
+    "rcx_corner \[-help\] <name> \[-resistance_scale <factor>\] \[-capacitance_scale <factor>\] - Gives a model a corner" \
+    "In an rcx_model block: a corner, by what it multiplies the resistance and capacitance of every layer and via by. A model without one has a single corner that changes nothing." \
+    {
+        {<name> {type str required 1 description {The corner's name. An estimate for an RC corner of the same name uses it by default}}}
+        {-resistance_scale {type double required 0 description {Multiplies every resistance (default 1)}}}
+        {-capacitance_scale {type double required 0 description {Multiplies every capacitance (default 1)}}}
+        {-help {type flag required 0 description {Show this usage message and return immediately}}}
+    }
+
+proc rcx_write_model {args} {
+    rcx::_help rcx_write_model $args
+    if {[llength $args] != 2} {
+        error "rcx_write_model: takes a model's name and a file"
+    }
+    lassign $args name path
+    if {[rcx_model_text_cmd $name] != 0} {
+        error "rcx_write_model: [rcx_last_error_cmd]"
+    }
+    if {[catch {
+        set file [open $path w]
+        try {
+            puts -nonewline $file [rcx_last_result_cmd]
+        } finally {
+            close $file
+        }
+    } message]} {
+        error "rcx_write_model: $message"
+    }
+    return
+}
+register_command_help rcx_write_model \
+    "rcx_write_model \[-help\] <name> <filename> - Writes a model as a Tcl file" \
+    "Writes a model as an rcx_model command that makes the same one again, to the last digit, when the file is sourced." \
+    {
+        {<name> {type str required 1 description {The model}}}
+        {<filename> {type file required 1 description {The file to write}}}
         {-help {type flag required 0 description {Show this usage message and return immediately}}}
     }

@@ -3,17 +3,33 @@
 // A function returning int returns 0 on success and 1 on failure, with the
 // reason in rcx_last_error_cmd().
 %{
-int rcx_estimate_cmd(const char *corner, const char *min_layer, const char *max_layer, const char *pair_lengths, double max_segment, int replace);
+int rcx_estimate_cmd(const char *corner, const char *model, const char *model_corner, const char *min_layer, const char *max_layer,
+                     const char *pair_lengths, double max_segment, int replace);
 int rcx_update_cmd();
-int rcx_report_layers_cmd(const char *min_layer, const char *max_layer, const char *pair_lengths);
+int rcx_report_layers_cmd(const char *model, const char *model_corner, const char *min_layer, const char *max_layer, const char *pair_lengths);
+int rcx_begin_model_cmd(const char *name);
+int rcx_model_units_cmd(const char *length, const char *resistance, const char *capacitance);
+int rcx_model_layer_cmd(const char *name, double width, double resistance, double capacitance);
+int rcx_model_via_cmd(const char *name, double resistance, double capacitance);
+int rcx_model_corner_cmd(const char *name, double resistance_scale, double capacitance_scale);
+int rcx_end_model_cmd(int keep);
+int rcx_model_text_cmd(const char *name);
 const char *rcx_last_error_cmd();
 const char *rcx_last_result_cmd();
 const char *rcx_last_messages_cmd();
 %}
 
-int rcx_estimate_cmd(const char *corner, const char *min_layer, const char *max_layer, const char *pair_lengths, double max_segment, int replace);
+int rcx_estimate_cmd(const char *corner, const char *model, const char *model_corner, const char *min_layer, const char *max_layer,
+                     const char *pair_lengths, double max_segment, int replace);
 int rcx_update_cmd();
-int rcx_report_layers_cmd(const char *min_layer, const char *max_layer, const char *pair_lengths);
+int rcx_report_layers_cmd(const char *model, const char *model_corner, const char *min_layer, const char *max_layer, const char *pair_lengths);
+int rcx_begin_model_cmd(const char *name);
+int rcx_model_units_cmd(const char *length, const char *resistance, const char *capacitance);
+int rcx_model_layer_cmd(const char *name, double width, double resistance, double capacitance);
+int rcx_model_via_cmd(const char *name, double resistance, double capacitance);
+int rcx_model_corner_cmd(const char *name, double resistance_scale, double capacitance_scale);
+int rcx_end_model_cmd(int keep);
+int rcx_model_text_cmd(const char *name);
 const char *rcx_last_error_cmd();
 const char *rcx_last_result_cmd();
 const char *rcx_last_messages_cmd();

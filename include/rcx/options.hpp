@@ -23,6 +23,11 @@ namespace rcx
         /// @brief A wire is split into resistors no longer than this
         /// (microns, 1 or more), with its capacitance spread between them.
         double max_segment_um = 50.0;
+        /// @brief The model that R and C come from, by name; the LEF if empty.
+        std::string model;
+        /// @brief The model's corner. Empty: the one called as the RcCorner
+        /// written to, or the only one.
+        std::string model_corner;
         /// @brief Replace networks that something else made (such as SPEF),
         /// which are left alone otherwise.
         bool replace = false;
