@@ -118,18 +118,20 @@ namespace rcx
 
     void NearbyMetal::set_fixed(const FixedMetal &fixed)
     {
-        for (std::uint32_t cell = 0; cell < lengths_.size(); ++cell)
+        for (std::size_t at = 0; at < layers_.size(); ++at)
         {
-            const std::size_t at = cell / std::size_t(cells_per_layer());
-            if (const auto &straps = fixed.straps_[at])
-            {
-                fixed_area_[cell] = float(straps->first);
-                fixed_tracks_[cell] = float(straps->second);
-                continue;
-            }
-            fixed_area_[cell] = float(double(fixed.area_[cell]) / area(cell));
-            // A track is taken up from both sides.
-            fixed_tracks_[cell] = float(double(fixed.sides_[cell]) / 2.0 * layers_[at].pitch / area(cell));
+            const auto &straps = fixed.straps_[at];
+            std::vector<std::int64_t> under(static_cast<std::size_t>(columns_)); // in each column, from this row down
+            for (std::int64_t row = rows_ - 1; row >= 0; --row)
+                for (std::int64_t column = 0; column < columns_; ++column)
+                {
+                    const std::uint32_t cell = this->cell(at, column, row);
+                    under[std::size_t(column)] += fixed.under_[cell];
+                    const std::int64_t covered = fixed.area_[cell] + under[std::size_t(column)] * size_;
+                    fixed_area_[cell] = float(straps ? straps->first : double(covered) / area(cell));
+                    // A track is taken up from both sides.
+                    fixed_tracks_[cell] = float(straps ? straps->second : double(fixed.sides_[cell]) / 2.0 * layers_[at].pitch / area(cell));
+                }
         }
         all_touched_ = true;
         touched_.clear();
@@ -226,7 +228,7 @@ namespace rcx
     }
 
     FixedMetal::FixedMetal(const NearbyMetal &grid)
-        : grid_(grid), area_(grid.lengths_.size()), sides_(grid.lengths_.size()), straps_(grid.layers_.size())
+        : grid_(grid), area_(grid.lengths_.size()), under_(grid.lengths_.size()), sides_(grid.lengths_.size()), straps_(grid.layers_.size())
     {
     }
 
@@ -235,7 +237,7 @@ namespace rcx
         const std::size_t slot = grid_.slot(layer);
         if (slot == grid_.layers_.size() || box.ur.x <= box.ll.x || box.ur.y <= box.ll.y)
             return;
-        add_area(slot, box, 1);
+        add_area(slot, box);
         if (grid_.layers_[slot].horizontal)
         {
             add_side(slot, box.ll, {box.ur.x, box.ll.y});
@@ -264,31 +266,60 @@ namespace rcx
         for (std::size_t i = 0; i < outline.size(); ++i)
         {
             const le::Point a = outline[i], b = outline[(i + 1) % outline.size()];
-            if (a.x != b.x)
-                add_area(slot, {{std::min(a.x, b.x), grid_.die_.ll.y}, {std::max(a.x, b.x), std::max((a.y + b.y) / 2, grid_.die_.ll.y)}},
-                         (b.x > a.x) == (twice > 0.0) ? 1 : -1);
+            const int sign = (b.x > a.x) == (twice > 0.0) ? 1 : -1;
+            // A slanted side is taken as steps, eight or more to a grid cell.
+            const std::int64_t steps = 1 + std::min(std::abs(b.x - a.x), std::abs(b.y - a.y)) * 8 / grid_.size_;
+            le::Point from = a;
+            for (std::int64_t step = 1; step <= steps; ++step)
+            {
+                const le::Point to{a.x + (b.x - a.x) * step / steps, a.y + (b.y - a.y) * step / steps};
+                add_under(slot, std::min(from.x, to.x), std::max(from.x, to.x), (from.y + to.y) / 2, sign);
+                from = to;
+            }
             if (grid_.layers_[slot].horizontal ? a.y == b.y : a.x == b.x)
                 add_side(slot, a, b);
         }
     }
 
-    void FixedMetal::add_area(std::size_t slot, const le::Rect &box, int sign)
+    // What is under `top`, down to the bottom of the die.
+    void FixedMetal::add_under(std::size_t slot, std::int64_t left, std::int64_t right, std::int64_t top, int sign)
+    {
+        const le::Rect &die = grid_.die_;
+        left = std::max(left, die.ll.x);
+        right = std::min(right, die.ur.x);
+        top = std::min(top, die.ur.y);
+        if (left >= right || top <= die.ll.y)
+            return;
+        const std::int64_t row = grid_.row(top);
+        for_columns(left, right, [&](std::int64_t column, std::int64_t width) {
+            area_[grid_.cell(slot, column, row)] += sign * width * (top - (die.ll.y + row * grid_.size_));
+            if (row > 0)
+                under_[grid_.cell(slot, column, row - 1)] += sign * width;
+        });
+    }
+
+    void FixedMetal::add_area(std::size_t slot, const le::Rect &box)
     {
         const le::Rect &die = grid_.die_;
         const std::int64_t left = std::max(box.ll.x, die.ll.x), right = std::min(box.ur.x, die.ur.x);
         const std::int64_t bottom = std::max(box.ll.y, die.ll.y), top = std::min(box.ur.y, die.ur.y);
         if (left >= right || bottom >= top)
             return;
-        const std::int64_t size = grid_.size_;
         for (std::int64_t row = grid_.row(bottom), last = grid_.row(top); row <= last; ++row)
         {
-            const std::int64_t low = std::max(bottom, die.ll.y + row * size), high = row == last ? top : die.ll.y + (row + 1) * size;
-            for (std::int64_t column = grid_.column(left), end = grid_.column(right); column <= end; ++column)
-            {
-                const std::int64_t from = std::max(left, die.ll.x + column * size), to = column == end ? right : die.ll.x + (column + 1) * size;
-                area_[grid_.cell(slot, column, row)] += sign * (to - from) * (high - low);
-            }
+            const std::int64_t low = std::max(bottom, die.ll.y + row * grid_.size_), high = row == last ? top : die.ll.y + (row + 1) * grid_.size_;
+            for_columns(left, right, [&](std::int64_t column, std::int64_t width) { area_[grid_.cell(slot, column, row)] += width * (high - low); });
         }
+    }
+
+    // Calls each(column, width) for the columns from `left` to `right`, which
+    // are in the die.
+    template <class Each>
+    void FixedMetal::for_columns(std::int64_t left, std::int64_t right, Each &&each) const
+    {
+        const std::int64_t start = grid_.die_.ll.x, size = grid_.size_;
+        for (std::int64_t column = grid_.column(left), last = grid_.column(right); column <= last; ++column)
+            each(column, (column == last ? right : start + (column + 1) * size) - std::max(left, start + column * size));
     }
 
     void FixedMetal::add_side(std::size_t slot, le::Point from, le::Point to)

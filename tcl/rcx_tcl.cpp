@@ -192,7 +192,8 @@ int rcx_report_layers_cmd(const char *model, const char *model_corner, const cha
         const bool top = i >= wires->via_ohms.size();
         const auto shown = [](double farads) { return std::format("{:.4g}", farads * 1e15); };
         text += std::format("{:<12} {:<10} {:>10.4g} {:>12.4g} {:>12.4g}{} {:>10} {:>10}  {}\n", layer.name, direction, layer.width_um, layer.ohms,
-                            layer.farads * 1e15, added(shown(layer.farads_beside), shown(layer.farads_above), shown(layer.farads_below)), top ? "-" : std::format("{:.4g}", wires->via_ohms[i]),
+                            layer.farads * 1e15, added(shown(layer.farads_beside), shown(layer.farads_above), shown(layer.farads_below)),
+                            top ? "-" : std::format("{:.4g}", wires->via_ohms[i]),
                             top ? "-" : std::format("{:.4g}", wires->via_farads[i] * 1e15), branches);
     }
     ctx.data<Buffers>().messages = std::move(text);

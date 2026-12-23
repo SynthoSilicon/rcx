@@ -147,11 +147,15 @@ namespace rcx
 
     private:
         friend class NearbyMetal;
-        void add_area(std::size_t slot, const le::Rect &box, int sign);
+        void add_area(std::size_t slot, const le::Rect &box);
+        void add_under(std::size_t slot, std::int64_t left, std::int64_t right, std::int64_t top, int sign);
+        template <class Each>
+        void for_columns(std::int64_t left, std::int64_t right, Each &&each) const;
         void add_side(std::size_t slot, le::Point from, le::Point to);
 
         const NearbyMetal &grid_;
         std::vector<std::int64_t> area_;  // dbu^2
+        std::vector<std::int64_t> under_; // dbu of its width, covered from top to bottom from this cell down
         std::vector<std::int64_t> sides_; // dbu, of the sides that run along the layer's direction
         // By layer: the area covered and the tracks taken up, as shares.
         std::vector<std::optional<std::pair<double, double>>> straps_;

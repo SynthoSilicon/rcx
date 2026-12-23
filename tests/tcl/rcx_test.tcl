@@ -200,7 +200,7 @@ make_near near 1
 # Straps that aren't drawn, in place of the one that is.
 expect "a corner" [rcx_estimate -rc_corner near -model near -power_layers {{layer:M2 1 4}}] rc_corner:near
 expect_near "C over straps" [total .cap_farads n1 near] [expr {1e-3 * (11 * 0.22 + 4.5 * 0.26 + 6.5 * 0.25)}]
-expect "a corner" [rcx_estimate -rc_corner near -model near -power_layers {{M1 0.5 2}}] rc_corner:near
+expect "a corner" [rcx_estimate -rc_corner near -model near -power_layers {{M1 "0.5 " " 2 "}}] rc_corner:near
 expect_near "C over the strap" [total .cap_farads n1 near] [expr {1e-3 * (11 * 0.22 + 4.5 * 0.85 + 6 * 0.83)}]
 delete_route [get_routes VDD]
 rcx_update

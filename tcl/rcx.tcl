@@ -60,7 +60,7 @@ proc rcx::_power_layers {command layers} {
             error "$command: -power_layers takes a list of {layer width pitch}, in microns, got \"$layer\""
         }
         lassign $layer name width pitch
-        lappend lines "$width $pitch [rcx::_name layer $name]"
+        lappend lines "[expr {double($width)}] [expr {double($pitch)}] [rcx::_name layer $name]"
     }
     return [join $lines "\n"]
 }

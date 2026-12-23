@@ -85,8 +85,9 @@ Left out, each is 0. A model where all are 0 ignores nearby metal.
 ## What is checked
 
 Each value must be a number above 0 (a via's capacitance, and what nearby metal
-adds, may be 0), and each name given once. A capacitance below 0.001 or above 10 fF per micron is refused,
-as its unit must be wrong. An error says where it is:
+adds, may be 0), and each name given once. A capacitance below 0.001 or above
+10 fF per micron is refused, as its unit must be wrong. An error says where it
+is:
 
 ```
 rcx_model n45: n45.tcl line 6: rcx_layer metal3: needs -capacitance

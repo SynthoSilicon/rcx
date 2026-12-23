@@ -242,6 +242,31 @@ TEST(NearbyMetal, PolygonsCountAsTheRectanglesTheyAreMadeOf)
     EXPECT_DOUBLE_EQ(metal.covered(2, {100, 100}), 0.5);
 }
 
+TEST(NearbyMetal, ASlantedStrapIsWhereItRuns)
+{
+    // 1 um wide from corner to corner of the die, drawn either way round, and
+    // on to outside it: 22% of each cell on the diagonal, and next to nothing
+    // of the others.
+    const std::vector<le::Point> strap{{-12354, -11646}, {-11646, -12354}, {72354, 71646}, {71646, 72354}};
+    for (const bool backwards : {false, true})
+        for (const bool mirrored : {false, true})
+        {
+            std::vector<le::Point> outline = backwards ? std::vector(strap.rbegin(), strap.rend()) : strap;
+            if (mirrored)
+                for (le::Point &point : outline)
+                    point.x = 60000 - point.x;
+            NearbyMetal metal = make_metal();
+            FixedMetal fixed(metal);
+            fixed.add(2, outline);
+            metal.set_fixed(fixed);
+            metal.refresh();
+            for (int x = 0; x < 10; ++x)
+                for (int y = 0; y < 10; ++y)
+                    EXPECT_NEAR(metal.covered(2, {x * 6000 + 100, y * 6000 + 100}), (mirrored ? 9 - x : x) == y ? 0.22 : 0.0, 0.0201)
+                        << x << " " << y << (backwards ? " backwards" : "") << (mirrored ? " mirrored" : "");
+        }
+}
+
 TEST(NearbyMetal, TellsWhichNetsAChangeReaches)
 {
     Wires wires = make_wires();
@@ -347,6 +372,33 @@ TEST(NearbyMetal, OfTheLayout)
     row.options.power_layers = {{.layer = "M5", .width_um = 1.0, .pitch_um = 4.0}};
     ok(estimate(row.ctx, row.options));
     EXPECT_NEAR(row.femtofarads(), alone + 9.0 * 0.1, 1e-9);
+}
+
+TEST(NearbyMetal, SpecialWiringOfEveryShape)
+{
+    // The same strap as a rectangle, a polygon, and a path along its middle
+    // with a corner; then a slanted path, whose area is its length by its width.
+    Row row;
+    const le::ShapeId strap = row.strap(row.layout, "M4", kOver);
+    ok(estimate(row.ctx, row.options));
+    const double covered = row.femtofarads();
+    const auto draw = [&](std::vector<le::Rect> rects, std::vector<le::Path> paths, std::vector<le::Polygon> polygons) {
+        le::ShapeChanges changes;
+        changes.rects = std::move(rects);
+        changes.paths = std::move(paths);
+        changes.polygons = std::move(polygons);
+        ok(row.session.write("edit").update_shape(strap, changes));
+        row.updated();
+        return row.femtofarads();
+    };
+    const double alone = draw({}, {}, {});
+    EXPECT_NEAR(covered, alone + 9.0 * 0.1, 1e-9);
+    EXPECT_NEAR(draw({}, {}, {{.points = {{0, 0}, {0, 6000}, {12000, 6000}, {12000, 0}}}}), covered, 1e-9);
+    EXPECT_NEAR(draw({}, {{.width = 6000, .polygon = {.points = {{0, 3000}, {12000, 3000}, {12000, 40000}}}}}, {}), covered, 1e-9);
+    // 1 um wide from corner to corner of a cell of 6 um: 22% of it. The net has
+    // 4.5 um there.
+    const double slanted = draw({}, {{.width = 1000, .polygon = {.points = {{0, 0}, {6000, 6000}}}}}, {});
+    EXPECT_NEAR(slanted, alone + 4.5 * 0.22 * 0.1, 4.5 * 0.0201 * 0.1);
 }
 
 // What the saved map depends on: each is changed by itself after an estimate,
