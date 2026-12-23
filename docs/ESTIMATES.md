@@ -160,7 +160,8 @@ power grid that the models weren't made from:
 | 7 nm aes, a power grid left out of the fit | 11 to 12% | 9 to 10% |
 | 7 nm uart, fitted to aes, four power grids | 22 to 33% | 9 to 13% |
 
-Shorter nets are 12 to 21% off with nearby metal; the wires matter less there.
+Over all nets with more than 1 um of wire it's 12 to 24% with nearby metal: short
+ones are further off, and their wires matter less.
 
 These designs have the same router and extractor as those the models were made
 from. Expect less from a model used elsewhere.

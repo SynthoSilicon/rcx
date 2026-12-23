@@ -642,13 +642,13 @@ TEST(Update, AFailedCornerRollsBackTheOthers)
     row.expect_right({.corner = "top", .min_layer = "M7", .max_layer = "M8"});
 }
 
-TEST(Update, TwoDesignsAtOneCorner)
+namespace
 {
-    Row row;
-    le::DesignId other;
+    // A design of its own with one net, between two cells.
+    le::DesignId pair_of_cells(Row &row, const std::string &name)
     {
         le::WriteView view = row.session.write("edit");
-        other = ok(view.create_design({.library = row.library, .name = "other"}));
+        const le::DesignId other = ok(view.create_design({.library = row.library, .name = name}));
         const le::SchematicId schematic = ok(view.create_schematic({.design = other}));
         const le::LayoutId layout = ok(view.create_layout({.design = other}));
         const le::InstanceId x = row.instance(view, schematic, "x", row.inv), y = row.instance(view, schematic, "y", row.inv);
@@ -657,7 +657,33 @@ TEST(Update, TwoDesignsAtOneCorner)
         ok(view.update_pin(row.pin(view.root(), y, "A"), {.net = net}));
         row.place(view, layout, "x", row.inv, x, {0, 0});
         row.place(view, layout, "y", row.inv, y, {5000, 0});
+        return other;
     }
+}
+
+TEST(Update, ADesignIsDeletedWhileTwoShareItsCorner)
+{
+    // Its networks are left behind: each of the others finds them.
+    Row row;
+    const le::DesignId other = pair_of_cells(row, "other"), gone = pair_of_cells(row, "gone");
+    ok(estimate(row.ctx, {}, gone));
+    ok(estimate(row.ctx, {}, other));
+    const auto networks = [&] {
+        const le::ReadView view = row.session.read();
+        return view.root().get_rc_corner_net_parasitics(view.root().get_rc_corner_ids().front()).size();
+    };
+    EXPECT_EQ(networks(), 5u);
+    ok(row.session.write("edit").delete_design(gone));
+    ok(row.session.write("edit").update_layer(row.layers["M3"], {.resistance = 0.7}));
+    for (const Report &report : ok(update(row.ctx)))
+        EXPECT_TRUE(report.full);
+    EXPECT_EQ(networks(), 4u);
+}
+
+TEST(Update, TwoDesignsAtOneCorner)
+{
+    Row row;
+    const le::DesignId other = pair_of_cells(row, "other");
     EXPECT_EQ(ok(estimate(row.ctx, {}, other)).created, 1u);
     EXPECT_EQ(ok(estimate(row.ctx, {})).deleted, 0u); // not the other's
     row.move("d", {40000, 0});
@@ -730,48 +756,74 @@ TEST(Update, MoreChangesThanTheLogHolds)
 
 TEST(Update, MoreNetworksChangeThanTheLogHolds)
 {
-    // A chain of cells. Writing every net's RC mustn't make the next update,
-    // of one cell's two nets, start again.
-    constexpr int kCells = int(le::ChangeLog::kCapacity) + 10;
+    // A chain of cells at three corners, whose nets together are more than the
+    // log holds, and at one corner another design with one net. Writing them all
+    // mustn't make the next update, of one cell's two nets, start again.
+    constexpr int kCells = int(le::ChangeLog::kCapacity) * 2 / 5;
     Chip chip;
     std::vector<le::PlacementId> places;
-    {
+    const auto chain = [&](le::SchematicId schematic, le::LayoutId layout, int cells) {
         le::WriteView view = chip.session.write();
         le::Root &root = view.unrecorded_root();
-        le::NetId in = root.create_net({.schematic = chip.schematic, .name = "n"});
-        for (int i = 0; i < kCells; ++i)
+        le::NetId in = root.create_net({.schematic = schematic, .name = "n"});
+        for (int i = 0; i < cells; ++i)
         {
             const std::string name = std::to_string(i);
-            const le::InstanceId cell = root.create_instance({.schematic = chip.schematic, .name = "u" + name, .reference_design = chip.inv});
-            const le::NetId out = root.create_net({.schematic = chip.schematic, .name = "n" + name});
+            const le::InstanceId cell = root.create_instance({.schematic = schematic, .name = "u" + name, .reference_design = chip.inv});
+            const le::NetId out = root.create_net({.schematic = schematic, .name = "n" + name});
             root.create_pin({.instance = cell, .name = "A", .net = in});
             root.create_pin({.instance = cell, .name = "Y", .net = out});
             in = out;
-            places.push_back(root.create_placement({.layout = chip.layout,
+            places.push_back(root.create_placement({.layout = layout,
                                                     .name = "u" + name,
                                                     .reference_design = chip.inv,
                                                     .instance = cell,
                                                     .placement_status = le::PlacementStatus::PLACED,
                                                     .location = le::Point{(i % 256) * 2000, (i / 256) * 2000}}));
         }
+    };
+    chain(chip.schematic, chip.layout, kCells);
+    le::DesignId other;
+    le::SchematicId schematic;
+    le::LayoutId layout;
+    {
+        le::WriteView view = chip.session.write("edit");
+        other = ok(view.create_design({.library = chip.library, .name = "other"}));
+        schematic = ok(view.create_schematic({.design = other}));
+        layout = ok(view.create_layout({.design = other}));
     }
+    chain(schematic, layout, 2);
+
+    constexpr std::size_t kNets = kCells - 1;
+    const auto updated = [&](std::size_t Report::*what) {
+        std::size_t sum = 0;
+        for (const Report &report : ok(update(chip.ctx)))
+            sum += report.*what;
+        return sum;
+    };
     const auto move_one = [&](int cell) {
         ok(chip.session.write("move").update_placement(places[std::size_t(cell)], {.location = le::Point{1000, 1000}}));
-        const Report report = ok(update(chip.ctx)).front();
-        EXPECT_FALSE(report.full);
-        EXPECT_EQ(report.nets, 2u);
+        const std::vector<Report> reports = ok(update(chip.ctx));
+        ASSERT_EQ(reports.size(), 4u);
+        for (const Report &report : reports)
+            EXPECT_FALSE(report.full) << report.corner_name;
     };
     Model model = dense_model("m");
     for (ModelLayer &layer : model.layers)
         layer.beside_femtofarads = layer.above_femtofarads = layer.below_femtofarads = 0.0;
     chip.set(model);
-    EXPECT_EQ(ok(estimate(chip.ctx, {.model = "m"})).created, std::size_t(kCells - 1));
+    ok(estimate(chip.ctx, {.corner = "a", .model = "m"}, other));
+    for (const std::string corner : {"a", "b", "c"})
+        EXPECT_EQ(ok(estimate(chip.ctx, {.corner = corner, .model = "m"}, chip.top)).created, kNets);
     move_one(1000);
     for (ModelLayer &layer : model.layers)
         layer.femtofarads *= 2.0;
     chip.set(model);
-    EXPECT_EQ(ok(update(chip.ctx)).front().updated, std::size_t(kCells - 1));
+    EXPECT_EQ(updated(&Report::updated), 3 * kNets + 1);
     move_one(2000);
+    // One corner estimated again, and not the others.
+    EXPECT_EQ(ok(estimate(chip.ctx, {.corner = "b", .model = "m"}, chip.top)).unchanged, kNets);
+    move_one(3000);
     // And deleting them.
     for (const auto status : {le::PlacementStatus::UNPLACED, le::PlacementStatus::PLACED})
     {
@@ -780,13 +832,11 @@ TEST(Update, MoreNetworksChangeThanTheLogHolds)
             for (const le::PlacementId id : places)
                 ok(view.update_placement(id, {.placement_status = status}));
         }
-        const Report report = ok(update(chip.ctx)).front();
-        EXPECT_EQ(status == le::PlacementStatus::PLACED ? report.created : report.deleted, std::size_t(kCells - 1));
-        if (status == le::PlacementStatus::PLACED)
-            move_one(3000);
-        else
-            EXPECT_FALSE(ok(update(chip.ctx)).front().full);
+        EXPECT_EQ(updated(status == le::PlacementStatus::PLACED ? &Report::created : &Report::deleted), 3 * kNets + 1);
+        for (const Report &report : ok(update(chip.ctx)))
+            EXPECT_FALSE(report.full) << report.corner_name;
     }
+    move_one(4000);
 }
 
 TEST(Update, MoreNetlistChangesThanTheConnectivityKeeps)

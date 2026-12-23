@@ -515,11 +515,15 @@ namespace rcx
             }
 
             // Whether a network of no net here is one that rcx left behind:
-            // its net is gone, and it isn't another design's.
+            // its net is gone, and it isn't another design's. A Schematic
+            // stays when its Design is deleted.
             bool orphan(const le::NetParasiticsData &data) const
             {
+                if (data.source != kSource)
+                    return false;
                 const le::SchematicId of = top_of(root_, data.net);
-                return data.source == kSource && (of == root_.get_design_schematic(estimate_.design) || !root_.get_schematic(of));
+                const le::SchematicData *schematic = root_.get_schematic(of);
+                return !schematic || !root_.get_design(schematic->design) || of == root_.get_design_schematic(estimate_.design);
             }
 
             void keep_network(Index net, le::NetParasiticsId id)
@@ -772,8 +776,9 @@ namespace rcx
             Plan plan_;
         };
 
-        // Makes a plan's edits. The database is as the plan was made from.
-        std::expected<void, std::string> write(le::ext::WriteView &view, Estimate &estimate, Plan &plan)
+        // Makes a plan's edits, calling keep_up() every so many. The database is
+        // as the plan was made from, but for other estimates' networks.
+        std::expected<void, std::string> write(le::ext::WriteView &view, Estimate &estimate, Plan &plan, auto &keep_up)
         {
             Estimate::Saved &saved = *estimate.saved;
             const auto forget = [&](Index net, le::NetParasiticsId id) {
@@ -786,6 +791,8 @@ namespace rcx
                 saved.network_nets.insert_or_assign(id, net);
             };
             std::vector<le::NetParasiticsId> remove = std::move(plan.remove);
+            // Of a design that is gone: another's plan may have it too.
+            std::erase_if(remove, [&](le::NetParasiticsId id) { return !view.root().get_net_parasitics(id); });
             for (const le::NetParasiticsId id : remove)
                 if (const auto it = saved.network_nets.find(id); it != saved.network_nets.end())
                     forget(Index(it->second), id);
@@ -795,16 +802,6 @@ namespace rcx
                     remove.push_back(edit.id);
                     forget(edit.net, edit.id);
                 }
-            // The connectivity follows the change log only when asked, or as
-            // the view ends. Left behind by more than the log holds, it's
-            // built again, and then the next update has to start again.
-            auto keep_up = [&, last = view.root().change_log().end_sequence()]() mutable {
-                if (const std::uint64_t end = view.root().change_log().end_sequence(); end - last >= kMostNamed)
-                {
-                    (void)view.connectivity(estimate.design);
-                    last = end;
-                }
-            };
             for (std::span<const le::NetParasiticsId> rest = remove; !rest.empty(); rest = rest.subspan(std::min(rest.size(), kMostNamed)))
             {
                 if (const auto deleted = view.delete_net_parasitics_batch(rest.first(std::min(rest.size(), kMostNamed))); !deleted)
@@ -844,8 +841,6 @@ namespace rcx
                         return std::unexpected(id.error());
                     keep(nets[i], *id);
                 }
-            // Its own edits are in what it saves already.
-            saved.sequence = view.root().change_log().end_sequence();
             return {};
         }
 
@@ -892,49 +887,96 @@ namespace rcx
             return get_model(ctx, options.model);
         }
 
-        // Plans with the session locked for reading, so that the GUI keeps
-        // drawing, then writes; again if something was edited in between.
-        std::expected<Report, std::string> run(le::ext::ExtensionContext &ctx, Estimate &estimate)
+        // The log from `begin` on is rcx's own edits: no news to the estimates
+        // that were up to date then.
+        void pass_over(State &state, const le::Root &root, std::uint64_t begin)
         {
-            const auto model = model_of(ctx, estimate.options);
-            if (!model)
-                return std::unexpected(model.error());
-            // A model that had no corners may have been made again with one.
-            if (*model)
+            for (Estimate &estimate : state.estimates | std::views::values)
+                if (estimate.saved && estimate.saved->sequence == begin)
+                    estimate.saved->sequence = root.change_log().end_sequence();
+        }
+
+        // Plans with the session locked for reading, so that the GUI keeps
+        // drawing, then writes; again if something was edited in between. All of
+        // `estimates` in one go: each reads the log up to the same point, and
+        // what is written after that isn't news to any.
+        std::expected<std::vector<Report>, std::string> run(le::ext::ExtensionContext &ctx, State &state, std::span<Estimate *const> estimates)
+        {
+            std::vector<std::optional<Model>> models;
+            for (Estimate *estimate : estimates)
             {
-                const auto chosen = choose_corner(**model, estimate.options, {});
-                if (!chosen)
-                    return std::unexpected(chosen.error());
-                estimate.options.model_corner = *chosen;
+                auto model = model_of(ctx, estimate->options);
+                if (!model)
+                    return std::unexpected(model.error());
+                // A model that had no corners may have been made again with one.
+                if (*model)
+                {
+                    const auto chosen = choose_corner(**model, estimate->options, {});
+                    if (!chosen)
+                        return std::unexpected(chosen.error());
+                    estimate->options.model_corner = *chosen;
+                }
+                models.push_back(std::move(*model));
             }
+            // What they save says that their plans were carried out.
+            const auto forget = [](std::span<Estimate *const> planned) {
+                for (Estimate *estimate : planned)
+                    estimate->saved.reset();
+            };
             while (true)
             {
-                std::optional<Plan> plan;
+                std::vector<Plan> plans;
                 {
                     const le::ext::ReadView view = ctx.read();
-                    const auto flat = view.connectivity(estimate.design);
-                    if (!flat)
-                        return std::unexpected(flat.error());
-                    std::expected<Plan, std::string> made = Planner(view, estimate, *flat, technology_of(view), *model).plan();
-                    if (!made)
-                        return std::unexpected(made.error());
-                    plan = std::move(*made);
+                    for (std::size_t i = 0; i < estimates.size(); ++i)
+                    {
+                        const auto flat = view.connectivity(estimates[i]->design);
+                        std::expected<Plan, std::string> made =
+                            flat ? Planner(view, *estimates[i], *flat, technology_of(view), models[i]).plan() : std::unexpected(flat.error());
+                        if (!made)
+                        {
+                            forget(estimates.first(i));
+                            return std::unexpected(made.error());
+                        }
+                        plans.push_back(std::move(*made));
+                    }
                 }
-                if (plan->write.empty() && plan->remove.empty())
-                    return plan->report;
+                std::vector<Report> reports;
+                for (const Plan &plan : plans)
+                    reports.push_back(plan.report);
+                if (std::ranges::all_of(plans, [](const Plan &plan) { return plan.write.empty() && plan.remove.empty(); }))
+                    return reports;
+
                 le::ext::WriteView view = ctx.write();
-                if (view.root().mutation_version() != plan->mutation_version || view.root().change_log().end_sequence() != plan->sequence)
+                const le::Root &root = view.root();
+                const std::uint64_t begin = root.change_log().end_sequence();
+                if (root.mutation_version() != plans.front().mutation_version || begin != plans.front().sequence)
                 {
-                    estimate.saved.reset(); // it says the plan was carried out
+                    forget(estimates);
                     continue;
                 }
-                if (const auto written = write(view, estimate, *plan); !written)
-                {
-                    view.fail();
-                    estimate.saved.reset();
-                    return std::unexpected(written.error());
-                }
-                return plan->report;
+                // The connectivity follows the change log only when asked, or
+                // as the view ends. Left behind by more than the log holds,
+                // it's built again, and then the next update has to start again.
+                auto keep_up = [&, last = begin]() mutable {
+                    if (root.change_log().end_sequence() - last < kMostNamed)
+                        return;
+                    last = root.change_log().end_sequence();
+                    for (const Estimate &estimate : state.estimates | std::views::values)
+                        if (estimate.saved)
+                            (void)view.connectivity(estimate.design);
+                };
+                for (std::size_t i = 0; i < estimates.size(); ++i)
+                    if (const auto written = write(view, *estimates[i], plans[i], keep_up); !written)
+                    {
+                        view.fail();
+                        forget(estimates);
+                        return std::unexpected(written.error());
+                    }
+                pass_over(state, root, begin);
+                for (Estimate *estimate : estimates) // one may be new
+                    estimate->saved->sequence = root.change_log().end_sequence();
+                return reports;
             }
         }
     }
@@ -986,6 +1028,7 @@ namespace rcx
             if (!estimate.corner.valid())
             {
                 le::ext::WriteView view = ctx.write();
+                const std::uint64_t begin = view.root().change_log().end_sequence();
                 const auto made = view.create_rc_corner({.name = corner});
                 if (!made)
                 {
@@ -993,16 +1036,18 @@ namespace rcx
                     return std::unexpected(made.error());
                 }
                 estimate.corner = *made;
+                pass_over(state, view.root(), begin);
             }
-            std::expected<Report, std::string> report = run(ctx, estimate);
-            if (!report)
+            const std::array<Estimate *, 1> only{&estimate};
+            const auto reports = run(ctx, state, only);
+            if (!reports)
             {
                 step.fail();
-                return report;
+                return std::unexpected(reports.error());
             }
             see(ctx.read().root(), estimate);
             state.estimates.insert_or_assign({estimate.design, estimate.corner}, std::move(estimate));
-            return report;
+            return reports->front();
         });
     }
 
@@ -1024,18 +1069,10 @@ namespace rcx
             if (live.empty())
                 return std::unexpected("there is no estimate to update: run rcx_estimate first");
 
-            std::vector<Report> reports;
             le::ext::Transaction step = ctx.transaction("rcx_update");
-            for (Estimate *estimate : live)
-            {
-                std::expected<Report, std::string> report = run(ctx, *estimate);
-                if (!report)
-                {
-                    step.fail();
-                    return std::unexpected(report.error());
-                }
-                reports.push_back(std::move(*report));
-            }
+            auto reports = run(ctx, state, live);
+            if (!reports)
+                step.fail();
             return reports;
         });
     }
