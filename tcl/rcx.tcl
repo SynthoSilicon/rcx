@@ -51,6 +51,20 @@ proc rcx::_lengths {command lengths} {
     return [join $lengths " "]
 }
 
+# The power layers as rcx's C++ reads them: a width, a pitch and a name on a
+# line for each.
+proc rcx::_power_layers {command layers} {
+    set lines {}
+    foreach layer $layers {
+        if {[catch {llength $layer} count] || $count != 3 || ![rcx::_is_number [lindex $layer 1]] || ![rcx::_is_number [lindex $layer 2]]} {
+            error "$command: -power_layers takes a list of {layer width pitch}, in microns, got \"$layer\""
+        }
+        lassign $layer name width pitch
+        lappend lines "$width $pitch [rcx::_name layer $name]"
+    }
+    return [join $lines "\n"]
+}
+
 # A layer or RC corner by its name or its token.
 proc rcx::_name {kind value} {
     if {[string match "$kind:*" $value]} {
@@ -121,17 +135,18 @@ proc rcx::_model_command {command kind arguments defaults} {
 
 proc rcx_estimate {args} {
     rcx::_help rcx_estimate $args
-    set options [rcx::_options rcx_estimate $args [concat {-rc_corner {} -max_segment 50} $rcx::layer_defaults] {-replace}]
+    set options [rcx::_options rcx_estimate $args [concat {-rc_corner {} -max_segment 50 -power_layers {}} $rcx::layer_defaults] {-replace}]
     dict with options {}
     if {![rcx::_is_number ${-max_segment}]} {
         error "rcx_estimate: -max_segment takes a length in microns, got \"${-max_segment}\""
     }
     rcx::_finish rcx_estimate [rcx_estimate_cmd [rcx::_name rc_corner ${-rc_corner}] ${-model} [rcx::_name rc_corner ${-model_corner}] \
-        [rcx::_name layer ${-min_layer}] [rcx::_name layer ${-max_layer}] [rcx::_lengths rcx_estimate ${-pair_lengths}] ${-max_segment} ${-replace}]
+        [rcx::_name layer ${-min_layer}] [rcx::_name layer ${-max_layer}] [rcx::_lengths rcx_estimate ${-pair_lengths}] \
+        [rcx::_power_layers rcx_estimate ${-power_layers}] ${-max_segment} ${-replace}]
     return [rcx_last_result_cmd]
 }
 register_command_help rcx_estimate \
-    "rcx_estimate \[-help\] \[-rc_corner name\] \[-model name\] \[-model_corner name\] \[-min_layer layer\] \[-max_layer layer\] \[-pair_lengths lengths\] \[-max_segment um\] \[-replace\] - Estimates the RC of every net of the current layout" \
+    "rcx_estimate \[-help\] \[-rc_corner name\] \[-model name\] \[-model_corner name\] \[-min_layer layer\] \[-max_layer layer\] \[-pair_lengths lengths\] \[-power_layers layers\] \[-max_segment um\] \[-replace\] - Estimates the RC of every net of the current layout" \
     "Estimates the RC of every signal net of the current layout, or the only one, from where its cells are placed, before routing: a short wire tree over the net's pins, with the resistance and capacitance that the LEF, or a model made with rcx_model, gives its layers and vias. Writes a net_parasitics object for each net at an RC corner, which a timer such as sta reads, and returns the corner's token. One undo step. Nets that already have the right RC are left alone, as are nets whose RC came from something else, such as SPEF. rcx_update brings it up to date after an edit. Docs: ESTIMATES.md." \
     {
         {-rc_corner {type str required 0 description {The RC corner to write to, by name or token, made if there is none (default: the only one, or a new one called rcx)}}}
@@ -140,6 +155,7 @@ register_command_help rcx_estimate \
         {-min_layer {type str required 0 description {The lowest routing layer to put wires on (default: the second)}}}
         {-max_layer {type str required 0 description {The highest routing layer to put wires on (default: the third from the top, as the top two are taken to be for power, or the top one of four or fewer)}}}
         {-pair_lengths {type str required 0 description {Wires go on pairs of layers, one horizontal and one vertical. A branch of a net's tree this long, in microns, or longer goes on the next pair up: a rising list, one length for each pair after the first (default {15 120})}}}
+        {-power_layers {type str required 0 description {A power grid that isn't drawn yet, for a model that depends on nearby metal: {layer width pitch} for each of its layers, in microns, where pitch is from one strap to the next, power or ground. On those layers it takes the place of the layout's special wiring (default: none, only what is drawn)}}}
         {-max_segment {type double required 0 description {Split wires into resistors no longer than this, in microns, 1 or more (default 50)}}}
         {-replace {type flag required 0 description {Also replace RC that came from something else, such as SPEF}}}
         {-help {type flag required 0 description {Show this usage message and return immediately}}}
@@ -233,16 +249,20 @@ register_command_help rcx_units \
 
 proc rcx_layer {args} {
     rcx::_help rcx_layer $args
-    rcx::_model_command rcx_layer layer $args {-width {} -resistance {} -capacitance {}}
+    rcx::_model_command rcx_layer layer $args \
+        {-width {} -resistance {} -capacitance {} -beside_capacitance 0 -above_capacitance 0 -below_capacitance 0}
 }
 register_command_help rcx_layer \
-    "rcx_layer \[-help\] <name> -width <length> -resistance <value> -capacitance <value> - Gives a model the R and C of a routing layer's wires" \
-    "In an rcx_model block: the resistance and capacitance of a routing layer's wires, for each unit of their length. The capacitance is all of a wire's: to the ground and to its neighbours." \
+    "rcx_layer \[-help\] <name> -width <length> -resistance <value> -capacitance <value> \[-beside_capacitance <value>\] \[-above_capacitance <value>\] \[-below_capacitance <value>\] - Gives a model the R and C of a routing layer's wires" \
+    "In an rcx_model block: the resistance and capacitance of a routing layer's wires, for each unit of their length. The capacitance is all of a wire's: to the ground and to its neighbours. It's either one number for typical surroundings, or what a wire has by itself and what metal beside, above and below it adds: then an estimate looks at the other nets' wires and the power grid around each wire." \
     {
         {<name> {type str required 1 description {The routing layer, as the LEF calls it}}}
         {-width {type double required 1 description {The width of the wires that the values are for. An estimate checks that it's the layer's WIDTH in the LEF}}}
         {-resistance {type double required 1 description {Resistance per unit of length, not per square}}}
-        {-capacitance {type double required 1 description {Capacitance per unit of length}}}
+        {-capacitance {type double required 1 description {Capacitance per unit of length, without what the next three add}}}
+        {-beside_capacitance {type double required 0 description {Added per unit of length if all the tracks beside the wire are in use, and less in proportion (default 0)}}}
+        {-above_capacitance {type double required 0 description {Added if the layer above is covered with metal, and less in proportion (default 0)}}}
+        {-below_capacitance {type double required 0 description {Added if the layer below is covered with metal, and less in proportion (default 0)}}}
         {-help {type flag required 0 description {Show this usage message and return immediately}}}
     }
 

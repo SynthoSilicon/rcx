@@ -1,5 +1,7 @@
 #include "rcx/wires.hpp"
 
+#include "rcx/nearby_metal.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <format>
@@ -74,6 +76,9 @@ namespace rcx
                 wire.width_um = layer->width_um;
                 wire.ohms = layer->ohms * r;
                 wire.farads = layer->femtofarads * c;
+                wire.farads_beside = layer->beside_femtofarads * c;
+                wire.farads_above = layer->above_femtofarads * c;
+                wire.farads_below = layer->below_femtofarads * c;
             }
             for (std::uint32_t i = 0; i < cuts.size(); ++i)
             {
@@ -88,6 +93,23 @@ namespace rcx
                     wires.via_ohms[i] += via->ohms * r;
                     wires.via_farads[i] += via->femtofarads * c;
                 }
+            }
+            return {};
+        }
+
+        std::expected<void, std::string> check_power_layers(const Wires &wires, const Options &options)
+        {
+            if (!options.power_layers.empty() && !NearbyMetal::matters(wires))
+                return std::unexpected("power layers need a model whose layers say what nearby metal adds");
+            for (auto it = options.power_layers.begin(); it != options.power_layers.end(); ++it)
+            {
+                if (const auto layer = find_layer(wires.layers, it->layer, "power layer"); !layer)
+                    return std::unexpected(layer.error());
+                if (std::any_of(options.power_layers.begin(), it, [&](const PowerLayer &other) { return other.layer == it->layer; }))
+                    return std::unexpected(std::format("power layer {} is given twice", it->layer));
+                if (!std::isfinite(it->width_um) || !std::isfinite(it->pitch_um) || it->width_um <= 0.0 || it->pitch_um <= it->width_um)
+                    return std::unexpected(std::format("power layer {} needs a width above 0 and a wider pitch, not {:g} and {:g} um", it->layer,
+                                                       it->width_um, it->pitch_um));
             }
             return {};
         }
@@ -168,6 +190,9 @@ namespace rcx
             cut_names.clear();
             WireLayer wire{.id = id, .name = layer.name, .direction = layer.direction};
             wire.width_um = double(layer.width.value_or(0)) / wires.dbu_per_um;
+            // PITCH x y: tracks that run across are one y from the next.
+            const le::Point pitch = layer.pitch_xy.value_or(le::Point{layer.pitch.value_or(0), layer.pitch.value_or(0)});
+            wire.pitch_um = double(layer.direction == le::RoutingDirection::H ? pitch.y : pitch.x) / wires.dbu_per_um;
             if (wire.width_um > 0.0)
             {
                 wire.ohms = layer.resistance.value_or(0.0) / wire.width_um;
@@ -241,6 +266,8 @@ namespace rcx
         if (model)
             if (const auto used = use_model(wires, via_cuts, *model, options); !used)
                 return std::unexpected(used.error());
+        if (const auto checked = check_power_layers(wires, options); !checked)
+            return std::unexpected(checked.error());
         return wires;
     }
 }

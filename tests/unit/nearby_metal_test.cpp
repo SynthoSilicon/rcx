@@ -1,0 +1,580 @@
+// The map of nearby metal: its grid, what fills it, and what it adds to a
+// wire's capacitance. Then estimates and updates that use it.
+
+#include "chip.hpp"
+
+#include "rcx/model.hpp"
+#include "rcx/nearby_metal.hpp"
+
+#include <cmath>
+#include <limits>
+
+using namespace rcx;
+using namespace rcx::test;
+
+namespace
+{
+    using Pieces = std::vector<NearbyMetal::Piece>;
+    constexpr double kFemto = 1e-15;
+
+    void expect_error(const auto &result, const std::string &text)
+    {
+        ASSERT_FALSE(result.has_value());
+        EXPECT_NE(result.error().find(text), std::string::npos) << result.error();
+    }
+
+    // Layers 0 to 4 with 1000 dbu per micron: even ones horizontal, 0.1 um wide
+    // tracks 0.2 um apart. Wires go on 1 and 2, whose capacitance grows by 1,
+    // 0.5 and 0.25 fF a micron with full metal beside, above and below them.
+    Wires make_wires()
+    {
+        Wires wires{.dbu_per_um = 1000.0, .layers = {}, .via_ohms = {1, 1, 1, 1}, .via_farads = {0, 0, 0, 0}, .pairs = {{.horizontal = 2, .vertical = 1}}};
+        for (int i = 0; i < 5; ++i)
+            wires.layers.push_back({.name = "M" + std::to_string(i),
+                                    .direction = i % 2 ? le::RoutingDirection::V : le::RoutingDirection::H,
+                                    .width_um = 0.1,
+                                    .pitch_um = 0.2,
+                                    .ohms = 1.0,
+                                    .farads = 0.1 * kFemto,
+                                    .farads_beside = 1.0 * kFemto,
+                                    .farads_above = 0.5 * kFemto,
+                                    .farads_below = 0.25 * kFemto});
+        return wires;
+    }
+    // Cells of 6 um: 30 tracks.
+    NearbyMetal make_metal(const Wires &wires = make_wires(), const le::Rect &die = {{0, 0}, {60000, 60000}}) { return ok(NearbyMetal::make(die, wires)); }
+
+    // A horizontal wire on layer 2 in the grid cell at the bottom left.
+    Span wire(std::int64_t length, std::int64_t y = 1000) { return {.layer = 2, .from = {0, y}, .to = {length, y}}; }
+
+    void fill(NearbyMetal &metal, const std::vector<Span> &spans)
+    {
+        metal.add(metal.pieces(spans));
+        metal.refresh();
+    }
+}
+
+TEST(NearbyMetal, OnlyMattersIfAWireDependsOnIt)
+{
+    Wires wires = make_wires();
+    EXPECT_TRUE(NearbyMetal::matters(wires));
+    for (WireLayer &layer : wires.layers)
+        layer.farads_beside = layer.farads_above = layer.farads_below = 0.0;
+    EXPECT_FALSE(NearbyMetal::matters(wires));
+    wires.layers[4].farads_beside = 1.0; // no wires go on it
+    EXPECT_FALSE(NearbyMetal::matters(wires));
+    for (double WireLayer::*value : {&WireLayer::farads_beside, &WireLayer::farads_above, &WireLayer::farads_below})
+    {
+        wires.layers[1].*value = 1.0;
+        EXPECT_TRUE(NearbyMetal::matters(wires));
+        wires.layers[1].*value = 0.0;
+    }
+}
+
+TEST(NearbyMetal, Grid)
+{
+    EXPECT_EQ(make_metal().cell_size(), 6000);
+    // The lowest layer that wires go on says how big, not the others.
+    Wires wires = make_wires();
+    wires.layers[0].pitch_um = wires.layers[2].pitch_um = 0.4;
+    EXPECT_EQ(make_metal(wires).cell_size(), 6000);
+    wires.layers[1].pitch_um = 0.4;
+    EXPECT_EQ(make_metal(wires).cell_size(), 12000);
+    // A huge die has bigger cells, not more of them.
+    const NearbyMetal huge = make_metal(make_wires(), {{0, 0}, {60'000'000, 30'000'000}});
+    EXPECT_EQ(huge.cell_size(), 30000);
+
+    expect_error(NearbyMetal::make({}, make_wires()), "no die area");
+    expect_error(NearbyMetal::make({{0, 0}, {0, 100}}, make_wires()), "no die area");
+    wires.layers[2].pitch_um = 0.0;
+    expect_error(NearbyMetal::make({{0, 0}, {100, 100}}, wires), "layer M2 has no PITCH");
+    // The layer above and the one below don't need one.
+    wires = make_wires();
+    wires.layers[0].pitch_um = wires.layers[3].pitch_um = 0.0;
+    EXPECT_TRUE(NearbyMetal::make({{0, 0}, {100, 100}}, wires).has_value());
+}
+
+TEST(NearbyMetal, PiecesOfANet)
+{
+    const NearbyMetal metal = make_metal();
+    const auto lengths = [](const Pieces &pieces) {
+        std::vector<int> lengths;
+        for (const auto &piece : pieces)
+            lengths.push_back(piece.length);
+        return lengths;
+    };
+    EXPECT_EQ(lengths(metal.pieces(std::vector{wire(14000)})), (std::vector{6000, 6000, 2000}));
+    // From either end, and in any order; those in one cell are one piece.
+    const std::vector<Span> spans{{.layer = 2, .from = {1000, 1000}, .to = {8000, 1000}}, {.layer = 1, .from = {500, 0}, .to = {500, 3000}}, wire(2000)};
+    const std::vector<Span> turned{wire(2000), {.layer = 1, .from = {500, 3000}, .to = {500, 0}}, {.layer = 2, .from = {8000, 1000}, .to = {1000, 1000}}};
+    EXPECT_EQ(metal.pieces(spans), metal.pieces(turned));
+    EXPECT_EQ(lengths(metal.pieces(spans)), (std::vector{3000, 7000, 2000}));
+    // What is outside the die counts in the cell nearest to it.
+    EXPECT_EQ(metal.pieces(std::vector<Span>{{.layer = 2, .from = {-5000, -9000}, .to = {-1000, -9000}}}), metal.pieces(std::vector{wire(4000)}));
+    EXPECT_EQ(lengths(metal.pieces(std::vector<Span>{{.layer = 2, .from = {-5000, 0}, .to = {65000, 0}}})), (std::vector{11000, 6000, 6000, 6000, 6000, 6000, 6000, 6000, 6000, 11000}));
+    // A point has no length, and layer 4 isn't near a wire.
+    EXPECT_TRUE(metal.pieces(std::vector<Span>{{.layer = 2, .from = {5, 5}, .to = {5, 5}}, {.layer = 4, .from = {0, 0}, .to = {900, 0}}}).empty());
+}
+
+TEST(NearbyMetal, SharesOfWires)
+{
+    NearbyMetal metal = make_metal();
+    const le::Point here{100, 100}, there{7000, 100};
+    // 60 um of wire is 10 of the 30 tracks of a cell, and covers a sixth of it.
+    const std::vector<Span> spans(10, wire(6000));
+    fill(metal, spans);
+    EXPECT_DOUBLE_EQ(metal.beside(2, here), 0.33);
+    EXPECT_DOUBLE_EQ(metal.covered(2, here), 0.17);
+    EXPECT_DOUBLE_EQ(metal.beside(2, there), 0.0);
+    EXPECT_DOUBLE_EQ(metal.beside(1, here), 0.0);
+    // On layer 2: a third of what full neighbours add. On layer 1: a sixth of
+    // what a covered layer above adds. Layer 2 is below nothing.
+    EXPECT_NEAR(metal.farads(wire(4000)) / kFemto, 4.0 * 0.33 * 1.0, 1e-9);
+    EXPECT_NEAR(metal.farads({.layer = 1, .from = {100, 0}, .to = {100, 4000}}) / kFemto, 4.0 * 0.17 * 0.5, 1e-9);
+    // Half of a wire in the next cell, which is empty.
+    EXPECT_NEAR(metal.farads(wire(12000)) / kFemto, 6.0 * 0.33, 1e-9);
+    EXPECT_EQ(metal.farads(wire(9000)), metal.farads({.layer = 2, .from = {9000, 1000}, .to = {0, 1000}}));
+    // Layer 1 is below layer 2.
+    fill(metal, std::vector<Span>(20, {.layer = 1, .from = {100, 0}, .to = {100, 6000}}));
+    EXPECT_NEAR(metal.farads(wire(4000)) / kFemto, 4.0 * (0.33 * 1.0 + 0.33 * 0.25), 1e-9);
+    // More than fits is full.
+    fill(metal, std::vector<Span>(100, wire(6000)));
+    EXPECT_DOUBLE_EQ(metal.beside(2, here), 1.0);
+    // Taking all of it away leaves nothing.
+    metal.remove(metal.pieces(spans));
+    metal.remove(metal.pieces(std::vector<Span>(100, wire(6000))));
+    metal.refresh();
+    EXPECT_DOUBLE_EQ(metal.beside(2, here), 0.0);
+    EXPECT_NEAR(metal.farads(wire(4000)) / kFemto, 4.0 * 0.33 * 0.25, 1e-9);
+}
+
+TEST(NearbyMetal, CellsAtTheEdgeOfTheDie)
+{
+    // 62 um: the last cell is 8 um wide. 64 um: another one of 4 um.
+    for (const auto &[width, last] : {std::pair{62000, 8.0}, {64000, 4.0}})
+    {
+        NearbyMetal metal = make_metal(make_wires(), {{0, 0}, {width, 60000}});
+        fill(metal, std::vector<Span>(10, {.layer = 1, .from = {width - 100, 0}, .to = {width - 100, 6000}}));
+        EXPECT_DOUBLE_EQ(metal.beside(1, {width - 100, 100}), std::round(100.0 * 10.0 * 0.2 / last) / 100.0) << width;
+    }
+    // A die smaller than a cell has one.
+    NearbyMetal small = make_metal(make_wires(), {{1000, 1000}, {3000, 3000}});
+    fill(small, {{.layer = 2, .from = {1000, 2000}, .to = {3000, 2000}}});
+    EXPECT_DOUBLE_EQ(small.beside(2, {1500, 1500}), 0.1); // one of its ten tracks
+}
+
+TEST(NearbyMetal, SharesOfFixedMetal)
+{
+    NearbyMetal metal = make_metal();
+    const le::Point here{100, 100};
+    const auto set = [&](const auto &add) {
+        FixedMetal fixed(metal);
+        add(fixed);
+        metal.set_fixed(fixed);
+        metal.refresh();
+    };
+    // A strap 3 um wide along layer 2 covers half of a cell. A wire can be next
+    // to it on either side: that's one of the 15 tracks that are left.
+    set([](FixedMetal &fixed) { fixed.add(2, le::Rect{{0, 1000}, {60000, 4000}}); });
+    EXPECT_DOUBLE_EQ(metal.covered(2, here), 0.5);
+    EXPECT_DOUBLE_EQ(metal.beside(2, here), 0.07);
+    EXPECT_DOUBLE_EQ(metal.covered(2, {100, 7000}), 0.0);
+    // Wires share what is left: 5 more of the 15 tracks.
+    fill(metal, std::vector<Span>(5, wire(6000)));
+    EXPECT_DOUBLE_EQ(metal.beside(2, here), 0.4);
+    EXPECT_DOUBLE_EQ(metal.covered(2, here), 0.58);
+    // Fixed metal takes the place of what there was. Across the layer's
+    // direction, nothing runs beside it.
+    set([](FixedMetal &fixed) { fixed.add(2, le::Rect{{1000, 0}, {4000, 60000}}); });
+    EXPECT_DOUBLE_EQ(metal.beside(2, here), 0.33);
+    // No room at all: full, not without end.
+    set([](FixedMetal &fixed) { fixed.add(2, le::Rect{{-99000, -99000}, {99000, 99000}}); });
+    EXPECT_DOUBLE_EQ(metal.covered(2, here), 1.0);
+    EXPECT_DOUBLE_EQ(metal.beside(2, here), 1.0);
+    // Outside the die it's near no wire.
+    set([](FixedMetal &fixed) { fixed.add(2, le::Rect{{-9000, -9000}, {99000, 0}}); });
+    EXPECT_DOUBLE_EQ(metal.covered(2, here), 0.08);
+    EXPECT_DOUBLE_EQ(metal.beside(2, here), 0.17);
+}
+
+TEST(NearbyMetal, StrapsAllOverALayer)
+{
+    NearbyMetal metal = make_metal();
+    FixedMetal fixed(metal);
+    fixed.add(2, le::Rect{{0, 0}, {60000, 60000}}); // which the straps replace
+    fixed.add(1, le::Rect{{0, 0}, {3000, 6000}});
+    fixed.set_straps(2, 1.0, 4.0, 1000.0);
+    metal.set_fixed(fixed);
+    metal.refresh();
+    for (const le::Point at : {le::Point{100, 100}, {30000, 30000}, {59000, 59000}})
+    {
+        EXPECT_DOUBLE_EQ(metal.covered(2, at), 0.25);
+        // One track of 20 every 4 um, and 5 of those are under the strap.
+        EXPECT_DOUBLE_EQ(metal.beside(2, at), 0.07);
+    }
+    EXPECT_DOUBLE_EQ(metal.covered(1, {100, 100}), 0.5);
+}
+
+TEST(NearbyMetal, PolygonsCountAsTheRectanglesTheyAreMadeOf)
+{
+    // An L over several cells, drawn either way round, and a slanted square.
+    const std::vector<le::Point> l{{1000, 2000}, {20000, 2000}, {20000, 5000}, {7000, 5000}, {7000, 31000}, {1000, 31000}};
+    for (const bool backwards : {false, true})
+    {
+        NearbyMetal a = make_metal(), b = make_metal();
+        FixedMetal polygon(a), rectangles(b);
+        polygon.add(2, backwards ? std::vector(l.rbegin(), l.rend()) : l);
+        rectangles.add(2, le::Rect{{1000, 5000}, {7000, 31000}});
+        rectangles.add(2, le::Rect{{1000, 2000}, {20000, 5000}});
+        a.set_fixed(polygon);
+        b.set_fixed(rectangles);
+        a.refresh();
+        b.refresh();
+        for (int x = 0; x < 10; ++x)
+            for (int y = 0; y < 10; ++y)
+                EXPECT_DOUBLE_EQ(a.covered(2, {x * 6000 + 100, y * 6000 + 100}), b.covered(2, {x * 6000 + 100, y * 6000 + 100})) << x << " " << y;
+    }
+    NearbyMetal metal = make_metal();
+    FixedMetal slanted(metal);
+    slanted.add(2, std::vector<le::Point>{{0, 0}, {6000, 0}, {0, 6000}});
+    metal.set_fixed(slanted);
+    metal.refresh();
+    EXPECT_DOUBLE_EQ(metal.covered(2, {100, 100}), 0.5);
+}
+
+TEST(NearbyMetal, TellsWhichNetsAChangeReaches)
+{
+    Wires wires = make_wires();
+    const Span low{.layer = 1, .from = {100, 0}, .to = {100, 5000}};
+    for (const bool depends : {true, false})
+    {
+        wires.layers[1].farads_above = depends ? 0.5 * kFemto : 0.0;
+        NearbyMetal metal = make_metal(wires);
+        fill(metal, {wire(5000), low, {.layer = 2, .from = {50000, 0}, .to = {52000, 0}}});
+        const Pieces beside = metal.pieces(std::vector{wire(1000)}), above = metal.pieces(std::vector{low}),
+                     far = metal.pieces(std::vector<Span>{{.layer = 2, .from = {7000, 0}, .to = {9000, 0}}});
+        EXPECT_FALSE(metal.changed(beside)); // the first time, all are new
+        fill(metal, {wire(6000), wire(6000)});
+        EXPECT_TRUE(metal.changed(beside));
+        EXPECT_EQ(metal.changed(above), depends);
+        EXPECT_FALSE(metal.changed(far));
+        // Too little to see, and so nothing changes.
+        fill(metal, {wire(20)});
+        EXPECT_FALSE(metal.changed(beside));
+        EXPECT_FALSE(metal.changed(above));
+        // Little by little it does.
+        bool changed = false;
+        for (int i = 0; i < 20; ++i)
+        {
+            fill(metal, {wire(200)});
+            changed |= metal.changed(beside);
+        }
+        EXPECT_TRUE(changed);
+    }
+}
+
+// --- Estimates ---
+
+namespace
+{
+    // Two cells 10 um apart on a die of 60 by 60 um: a net of 9 um on M3, the
+    // horizontal layer of the lowest pair. Metal is counted in cells of 6 um.
+    struct Row : Chip
+    {
+        Options options{.model = "dense"};
+        le::NetId net;
+        le::ShapeId outline;
+
+        Row()
+        {
+            outline = die({{0, 0}, {60000, 60000}});
+            add("a", inv, {0, 0});
+            add("b", inv, {10000, 0});
+            net = connect("n", {"a/Y", "b/A"});
+            set(dense_model());
+        }
+        double femtofarads(le::NetId of)
+        {
+            const auto data = network(of);
+            return data ? farads(*data) / kFemto : -1.0;
+        }
+        double femtofarads() { return femtofarads(net); }
+        Report updated() { return update(options); }
+    };
+    // Over the whole net, on M4: above it.
+    const le::Rect kOver{{0, 0}, {12000, 6000}};
+}
+
+TEST(NearbyMetal, EstimatesUseIt)
+{
+    // Without it, 9 um of 0.11 fF.
+    Row row;
+    Model plain = dense_model("plain");
+    for (ModelLayer &layer : plain.layers)
+        layer.beside_femtofarads = layer.above_femtofarads = layer.below_femtofarads = 0.0;
+    row.set(plain);
+    ok(estimate(row.ctx, {.model = "plain"}));
+    EXPECT_NEAR(row.femtofarads(), 9.0 * 0.11, 1e-9);
+    // The net itself is the only wire: 9 um of the 360 um of track in two
+    // cells, rounded.
+    ok(estimate(row.ctx, row.options));
+    const double alone = row.femtofarads();
+    EXPECT_NEAR(alone, 9.0 * (0.11 + 0.025 * 0.2), 9.0 * 0.005 * 0.2 + 1e-9);
+    // Straps above and below: a quarter of M4 and half of M2.
+    row.options.power_layers = {{.layer = "M4", .width_um = 1.0, .pitch_um = 4.0}, {.layer = "M2", .width_um = 2.0, .pitch_um = 4.0}};
+    ok(estimate(row.ctx, row.options));
+    EXPECT_NEAR(row.femtofarads(), alone + 9.0 * (0.25 * 0.1 + 0.5 * 0.05), 1e-9);
+    // A wire split into short pieces has the same capacitance.
+    const double whole = row.femtofarads();
+    row.options.max_segment_um = 1.0;
+    ok(estimate(row.ctx, row.options));
+    EXPECT_EQ(row.network(row.net)->cap_farads.size(), 10u);
+    EXPECT_NEAR(row.femtofarads(), whole, 1e-9);
+}
+
+TEST(NearbyMetal, OfTheLayout)
+{
+    Row row;
+    ok(estimate(row.ctx, row.options));
+    const double alone = row.femtofarads();
+    row.strap(row.layout, "M4", kOver);
+    EXPECT_FALSE(row.updated().full);
+    EXPECT_NEAR(row.femtofarads(), alone + 9.0 * 0.1, 1e-9);
+    // Straps given for a layer take the place of the layout's there.
+    row.options.power_layers = {{.layer = "M4", .width_um = 1.0, .pitch_um = 4.0}};
+    ok(estimate(row.ctx, row.options));
+    EXPECT_NEAR(row.femtofarads(), alone + 9.0 * 0.25 * 0.1, 1e-9);
+    row.options.power_layers = {{.layer = "M5", .width_um = 1.0, .pitch_um = 4.0}};
+    ok(estimate(row.ctx, row.options));
+    EXPECT_NEAR(row.femtofarads(), alone + 9.0 * 0.1, 1e-9);
+}
+
+// What the saved map depends on: each is changed by itself after an estimate,
+// and the net, which nothing else touches, follows.
+TEST(NearbyMetal, AnUpdateFollowsThePowerGrid)
+{
+    Row row;
+    const le::ShapeId far = row.strap(row.layout, "M4", {{30000, 30000}, {36000, 36000}});
+    ok(estimate(row.ctx, row.options));
+    const double alone = row.femtofarads();
+
+    const le::ShapeId strap = row.strap(row.layout, "M4", kOver);
+    Report report = row.updated();
+    EXPECT_FALSE(report.full);
+    EXPECT_EQ(report.updated, 1u);
+    EXPECT_NEAR(row.femtofarads(), alone + 9.0 * 0.1, 1e-9);
+    ok(row.session.write("edit").update_shape(strap, {.rects = std::vector<le::Rect>{{{0, 0}, {12000, 3000}}}}));
+    EXPECT_EQ(row.updated().updated, 1u);
+    EXPECT_NEAR(row.femtofarads(), alone + 9.0 * 0.05, 1e-9);
+    ok(row.session.write("edit").update_shape(strap, {.layer = row.layers.at("M2")}));
+    EXPECT_EQ(row.updated().updated, 1u);
+    EXPECT_NEAR(row.femtofarads(), alone + 9.0 * 0.5 * 0.05, 1e-9);
+    ok(row.session.write("edit").update_shape(strap, {.is_special = false}));
+    EXPECT_EQ(row.updated().updated, 1u);
+    EXPECT_NEAR(row.femtofarads(), alone, 1e-9);
+    ok(row.session.write("edit").update_shape(strap, {.is_special = true}));
+    EXPECT_EQ(row.updated().updated, 1u);
+    ok(row.session.write("edit").delete_shape(strap));
+    EXPECT_EQ(row.updated().updated, 1u);
+    EXPECT_NEAR(row.femtofarads(), alone, 1e-9);
+    // Not near it: nothing to do.
+    ok(row.session.write("edit").delete_shape(far));
+    report = row.updated();
+    EXPECT_FALSE(report.full);
+    EXPECT_EQ(report.nets, 0u);
+
+    // The Route with everything on it.
+    const le::ShapeId again = row.strap(row.layout, "M4", kOver);
+    EXPECT_EQ(row.updated().updated, 1u);
+    const le::RouteId route = row.session.read().root().get_shape(again)->route();
+    ok(row.session.write("edit").delete_route(route));
+    EXPECT_EQ(row.updated().updated, 1u);
+    EXPECT_NEAR(row.femtofarads(), alone, 1e-9);
+    ok(row.session.write().undo()); // the update
+    ok(row.session.write().undo()); // the Route
+    row.updated();
+    EXPECT_NEAR(row.femtofarads(), alone + 9.0 * 0.1, 1e-9);
+}
+
+TEST(NearbyMetal, AnUpdateFollowsOtherNets)
+{
+    // 20 more nets of 9 um in the same place, then away from it.
+    Row row;
+    ok(estimate(row.ctx, row.options));
+    const double alone = row.femtofarads();
+    std::vector<le::NetId> others;
+    for (int i = 0; i < 20; ++i)
+    {
+        const std::string a = "a" + std::to_string(i), b = "b" + std::to_string(i);
+        row.add(a, row.inv, {0, 2000});
+        row.add(b, row.inv, {10000, 2000});
+        others.push_back(row.connect("n" + std::to_string(i), {a + "/Y", b + "/A"}));
+    }
+    Report report = row.updated();
+    EXPECT_FALSE(report.full);
+    EXPECT_EQ(report.updated, 1u); // the first one, which no edit was to
+    // 21 nets in 60 tracks' length of two cells: 21 * 9 / 360.
+    const double beside = row.femtofarads();
+    EXPECT_NEAR(beside, 9.0 * (0.11 + 0.525 * 0.2), 9.0 * 0.005 * 0.2 + 1e-9);
+
+    // One less, in each way that a net can go.
+    const auto expect_less = [&](const auto &change, const auto &back) {
+        ASSERT_NEAR(row.femtofarads(), beside, 1e-9);
+        change();
+        row.updated();
+        EXPECT_LT(row.femtofarads(), beside);
+        back();
+        row.updated();
+        EXPECT_NEAR(row.femtofarads(), beside, 1e-9);
+    };
+    const auto undo = [&] {
+        ok(row.session.write().undo()); // the update
+        ok(row.session.write().undo());
+    };
+    expect_less([&] { row.move("b0", {10000, 30000}); }, undo);
+    expect_less([&] { row.unplace("b0"); }, undo);
+    expect_less([&] { ok(row.session.write("edit").delete_net(others[0])); }, undo);
+    expect_less([&] { ok(row.session.write("edit").update_net(others[0], {.use = le::SignalUse::POWER})); }, undo);
+    expect_less(
+        [&] {
+            le::WriteView view = row.session.write("edit");
+            const le::InstanceId b0 = view.root().get_instance_by_name(row.schematic, "b0");
+            ok(view.update_pin(row.pin(view.root(), b0, "A"), {.net = le::NetId{}}));
+        },
+        undo);
+
+    // A net whose network came from something else still has wires.
+    le::NetParasiticsId id;
+    {
+        const le::ReadView view = row.session.read();
+        for (const le::NetParasiticsId each : view.root().get_net_parasitics_ids())
+            if (view.root().get_net_parasitics(each)->net.id == others[0])
+                id = each;
+    }
+    ok(row.session.write("edit").update_net_parasitics(id, {.source = "spef"}));
+    row.updated();
+    EXPECT_NEAR(row.femtofarads(), beside, 1e-9);
+    for (int i = 0; i < 20; ++i)
+        row.move("b" + std::to_string(i), {0, 2000});
+    row.updated();
+    EXPECT_LT(row.femtofarads(), alone + 9.0 * 0.06 * 0.2);
+}
+
+TEST(NearbyMetal, AnUpdateFollowsTheDieAndTheLayers)
+{
+    Row row;
+    row.strap(row.layout, "M4", {{0, 0}, {12000, 3000}});
+    ok(estimate(row.ctx, row.options));
+    const double before = row.femtofarads();
+    // Cells of 6 um from y = -3 um: half as much of the strap's is in the net's.
+    ok(row.session.write("edit").update_shape(row.outline, {.rects = std::vector<le::Rect>{{{0, -4000}, {60000, 56000}}}}));
+    EXPECT_TRUE(row.updated().full);
+    EXPECT_LT(row.femtofarads(), before);
+    // Without one there is nothing to measure over.
+    ok(row.session.write("edit").delete_shape(row.outline));
+    expect_error(rcx::update(row.ctx), "no die area");
+    ok(row.session.write().undo());
+    ok(row.session.write("edit").update_shape(row.outline, {.rects = std::vector<le::Rect>{{{0, 0}, {60000, 60000}}}}));
+    row.updated();
+    EXPECT_NEAR(row.femtofarads(), before, 1e-9);
+    // A shape that isn't the die area nor wiring changes nothing.
+    le::ShapeData drawn{.owner = le::ShapeOwner::in_layout(row.layout), .layer = row.layers.at("M4")};
+    drawn.rects = std::vector<le::Rect>{kOver};
+    ok(row.session.write("edit").create_shape(std::move(drawn)));
+    const Report report = row.updated();
+    EXPECT_FALSE(report.full);
+    EXPECT_EQ(report.nets, 0u);
+
+    // Half as many tracks on M3: they're twice as full.
+    ok(row.session.write("edit").update_layer(row.layers.at("M3"), {.pitch = 400}));
+    row.updated();
+    EXPECT_GT(row.femtofarads(), before);
+    ok(row.session.write("edit").update_layer(row.layers.at("M3"), {.pitch_xy = le::Point{999, 200}, .clear_pitch = true}));
+    row.updated();
+    EXPECT_NEAR(row.femtofarads(), before, 1e-9);
+    ok(row.session.write("edit").update_layer(row.layers.at("M3"), {.clear_pitch_xy = true}));
+    expect_error(rcx::update(row.ctx), "layer M3 has no PITCH");
+}
+
+TEST(NearbyMetal, AnUpdateFollowsTheModel)
+{
+    Row row;
+    row.strap(row.layout, "M4", kOver);
+    row.strap(row.layout, "M2", kOver);
+    ok(estimate(row.ctx, row.options));
+    for (double ModelLayer::*value : {&ModelLayer::beside_femtofarads, &ModelLayer::above_femtofarads, &ModelLayer::below_femtofarads})
+    {
+        const double before = row.femtofarads();
+        Model model = dense_model();
+        model.layers[2].*value *= 2.0;
+        row.set(model);
+        EXPECT_TRUE(row.updated().full);
+        EXPECT_GT(row.femtofarads(), before);
+        row.set(dense_model());
+        row.updated();
+        EXPECT_NEAR(row.femtofarads(), before, 1e-9);
+    }
+    // To one that doesn't depend on it, and back.
+    Model model = dense_model();
+    for (ModelLayer &layer : model.layers)
+        layer.beside_femtofarads = layer.above_femtofarads = layer.below_femtofarads = 0.0;
+    row.set(model);
+    row.updated();
+    EXPECT_NEAR(row.femtofarads(), 9.0 * 0.11, 1e-9);
+    row.set(dense_model());
+    row.updated();
+    EXPECT_GT(row.femtofarads(), 9.0 * 0.25);
+    // A corner scales what is added as well.
+    const double typical = row.femtofarads();
+    model = dense_model();
+    model.corners = {{.name = "max", .capacitance_scale = 1.5}};
+    row.set(model);
+    row.updated();
+    EXPECT_NEAR(row.femtofarads(), typical * 1.5, 1e-9);
+}
+
+TEST(NearbyMetal, OfABlock)
+{
+    // A block with a strap across its own Layout, turned so that the strap
+    // lies along the net, over it. Then the block goes elsewhere.
+    Row row;
+    le::LayoutId inside;
+    {
+        le::WriteView view = row.session.write("edit");
+        const le::DesignId block = ok(view.create_design({.library = row.library, .name = "block"}));
+        const le::SchematicId schematic = ok(view.create_schematic({.design = block}));
+        row.instance(view, schematic, "i", row.inv);
+        inside = ok(view.create_layout({.design = block}));
+        le::ShapeData die{.owner = le::ShapeOwner::layout(inside)};
+        die.rects = std::vector<le::Rect>{{{0, 0}, {6000, 12000}}};
+        ok(view.create_shape(std::move(die)));
+        const le::InstanceId id = ok(view.create_instance({.schematic = row.schematic, .name = "u", .reference_design = block}));
+        row.place(view, row.layout, "u", block, id, {0, 0}, le::Orientation::W);
+    }
+    ok(estimate(row.ctx, row.options));
+    const double alone = row.femtofarads();
+    const le::ShapeId strap = row.strap(inside, "M4", {{0, 0}, {6000, 12000}});
+    EXPECT_FALSE(row.updated().full);
+    EXPECT_NEAR(row.femtofarads(), alone + 9.0 * 0.1, 1e-9);
+    ok(row.session.write("edit").update_shape(strap, {.rects = std::vector<le::Rect>{{{0, 0}, {3000, 12000}}}}));
+    row.updated();
+    EXPECT_NEAR(row.femtofarads(), alone + 9.0 * 0.05, 1e-9);
+    row.move("u", {30000, 30000});
+    row.updated();
+    EXPECT_NEAR(row.femtofarads(), alone, 1e-9);
+}
+
+TEST(NearbyMetal, PowerLayersThatCantBe)
+{
+    Row row;
+    const auto refused = [&](const std::vector<PowerLayer> &layers, const std::string &text, const std::string &model = "dense") {
+        expect_error(estimate(row.ctx, {.model = model, .power_layers = layers}), text);
+        EXPECT_TRUE(row.session.read().root().get_rc_corner_ids().empty());
+    };
+    refused({{.layer = "M9", .width_um = 1.0, .pitch_um = 4.0}}, "power layer M9 isn't a routing layer");
+    refused({{.layer = "M4", .width_um = 1.0, .pitch_um = 4.0}, {.layer = "M4", .width_um = 1.0, .pitch_um = 5.0}}, "power layer M4 is given twice");
+    const double inf = std::numeric_limits<double>::infinity(), nan = std::numeric_limits<double>::quiet_NaN();
+    for (const auto &[width, pitch] : {std::pair{0.0, 4.0}, {-1.0, 4.0}, {4.0, 4.0}, {5.0, 4.0}, {1.0, inf}, {1.0, nan}, {nan, 4.0}})
+        refused({{.layer = "M4", .width_um = width, .pitch_um = pitch}}, "needs a width above 0 and a wider pitch");
+    refused({{.layer = "M4", .width_um = 1.0, .pitch_um = 4.0}}, "power layers need a model", "");
+}

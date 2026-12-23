@@ -21,9 +21,15 @@ namespace rcx
         std::string name;
         le::RoutingDirection direction = le::RoutingDirection::NONE;
         double width_um = 0.0;
+        /// @brief From one track to the next; 0 if the LEF doesn't say.
+        double pitch_um = 0.0;
         /// @brief Of a wire of the default width, per micron.
         double ohms = 0.0;
         double farads = 0.0;
+        /// @brief What nearby metal adds to `farads`, which only a model says:
+        /// if all the tracks beside a wire were in use, and if the layer above
+        /// or below it were covered. See NearbyMetal.
+        double farads_beside = 0.0, farads_above = 0.0, farads_below = 0.0;
 
         friend bool operator==(const WireLayer &, const WireLayer &) = default;
     };

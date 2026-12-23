@@ -50,14 +50,6 @@ namespace
             set(make_model());
         }
 
-        // In both contexts: the second one's estimates are what updates are
-        // compared with.
-        void set(const Model &model)
-        {
-            ok(set_model(ctx, model));
-            ok(set_model(fresh, model));
-        }
-
         double ohms()
         {
             const auto data = network(net);
@@ -92,6 +84,15 @@ TEST(Model, RefusesWrongValues)
         if (wrong != 0.0)
             expect_error(add_via(model, {.name = "V1", .ohms = 1.0, .femtofarads = wrong}), "its capacitance must be a number of 0 or more");
     }
+    for (double ModelLayer::*value : {&ModelLayer::beside_femtofarads, &ModelLayer::above_femtofarads, &ModelLayer::below_femtofarads})
+        for (const double wrong : {-1.0, inf, nan})
+        {
+            ModelLayer layer = good;
+            layer.*value = wrong;
+            expect_error(add_layer(model, layer), "adds must be a number of 0 or more");
+            layer.*value = 200.0;
+            expect_error(add_layer(model, layer), "check the unit");
+        }
     // 0.2 pF or 0.2 aF a micron: the wrong unit.
     for (const double wrong : {200.0, 0.0002})
         expect_error(add_layer(model, {.name = "M1", .width_um = 0.1, .ohms = 2.0, .femtofarads = wrong}), "check the unit");

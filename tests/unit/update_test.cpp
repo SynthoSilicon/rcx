@@ -814,8 +814,12 @@ TEST(Update, ItsCornerIsRenamed)
 
 // Everything at once.
 
-TEST(Update, RandomEditsEqualEstimatingAgain)
+// `metal`: with a model whose capacitance depends on nearby metal, on a die
+// small enough for the nets to be near each other, and straps.
+static void random_edits(bool metal)
 {
+    const Options options{.model = metal ? "dense" : ""};
+    const std::int64_t side = metal ? 60 : 300;
     for (unsigned seed = 0; seed < 40; ++seed)
     {
         SCOPED_TRACE("seed " + std::to_string(seed));
@@ -825,7 +829,17 @@ TEST(Update, RandomEditsEqualEstimatingAgain)
         std::vector<le::InstanceId> cells;
         std::vector<le::NetId> nets;
         int names = 0;
-        const auto place = [&] { return le::Point{std::int64_t(below(300)) * 1000, std::int64_t(below(300)) * 1000}; };
+        if (metal)
+        {
+            chip.die({{0, 0}, {side * 1000, side * 1000}});
+            chip.set(dense_model());
+        }
+        std::vector<le::ShapeId> straps;
+        const auto place = [&] { return le::Point{std::int64_t(below(std::size_t(side))) * 1000, std::int64_t(below(std::size_t(side))) * 1000}; };
+        const auto strap = [&] {
+            const le::Point at = place();
+            return le::Rect{at, {at.x + std::int64_t(1 + below(20)) * 1000, at.y + std::int64_t(1 + below(20)) * 1000}};
+        };
         const auto add_cell = [&] { cells.push_back(chip.add("c" + std::to_string(names++), below(2) ? chip.inv : chip.buf, place())); };
         const auto add_net = [&] { nets.push_back(ok(chip.session.write("edit").create_net({.schematic = chip.schematic, .name = "n" + std::to_string(names++)}))); };
         const auto reconnect = [&] {
@@ -844,7 +858,7 @@ TEST(Update, RandomEditsEqualEstimatingAgain)
             reconnect();
         for (int i = 0; i < 3; ++i)
             chip.port("p" + std::to_string(i), nets[below(nets.size())], place());
-        ok(estimate(chip.ctx, {}));
+        ok(estimate(chip.ctx, options));
 
         std::size_t partial = 0;
         for (int round = 0; round < 60; ++round)
@@ -852,8 +866,23 @@ TEST(Update, RandomEditsEqualEstimatingAgain)
             for (std::size_t edits = 1 + below(4); edits > 0; --edits)
             {
                 const std::size_t cell = below(cells.size());
-                switch (below(12))
+                switch (below(metal ? 14 : 12))
                 {
+                case 12:
+                    straps.push_back(chip.strap(chip.layout, "M" + std::to_string(1 + below(6)), strap(), below(4) > 0));
+                    break;
+                case 13:
+                    straps = {};
+                    for (const le::ShapeId id : chip.session.read().root().get_shape_ids())
+                        if (chip.session.read().root().get_shape(id)->route().valid())
+                            straps.push_back(id);
+                    if (straps.empty())
+                        break;
+                    if (const le::ShapeId id = straps[below(straps.size())]; below(2))
+                        ok(chip.session.write("edit").delete_shape(id));
+                    else
+                        ok(chip.session.write("edit").update_shape(id, {.rects = std::vector<le::Rect>{strap()}}));
+                    break;
                 case 0: add_cell(); break;
                 case 1: add_net(); break;
                 case 2:
@@ -904,7 +933,7 @@ TEST(Update, RandomEditsEqualEstimatingAgain)
                 }
             }
             partial += !ok(update(chip.ctx)).front().full;
-            chip.expect_right();
+            chip.expect_right(options);
             if (testing::Test::HasFailure())
                 return;
         }
@@ -912,8 +941,12 @@ TEST(Update, RandomEditsEqualEstimatingAgain)
     }
 }
 
-TEST(Update, RandomEditsOfEveryKind)
+TEST(Update, RandomEditsEqualEstimatingAgain) { random_edits(false); }
+TEST(Update, RandomEditsNearMetalEqualEstimatingAgain) { random_edits(true); }
+
+static void random_edits_of_every_kind(bool metal)
 {
+    const Options options{.model = metal ? "dense" : ""};
     // On a design with a block that occurs twice in the top's Layout, one
     // with a Layout of its own that's placed twice, and cells whose box comes
     // from their Abstract's SIZE, its boundary or their Layout. An edit that's
@@ -929,6 +962,11 @@ TEST(Update, RandomEditsOfEveryKind)
         const auto box = [&] { return std::vector<le::Rect>{{{0, 0}, {std::int64_t(1 + below(5)) * 1000, std::int64_t(1 + below(5)) * 1000}}}; };
 
         Chip chip;
+        if (metal)
+        {
+            chip.die({{0, 0}, {200000, 200000}});
+            chip.set(dense_model());
+        }
         std::vector<le::DesignId> cells{chip.inv, chip.buf}, designs;
         std::vector<le::LayoutId> layouts{chip.layout};
         {
@@ -1005,6 +1043,10 @@ TEST(Update, RandomEditsOfEveryKind)
                     ok(view.update_pin(pin, {.net = any(top_nets)}));
         }
         int made = 0;
+        // One in the block's Layout, which is placed twice, and one in the top.
+        if (metal)
+            for (const le::LayoutId in : layouts)
+                chip.strap(in, "M4", {{0, 0}, {15000, 5000}});
 
         const auto edit = [&] {
             le::WriteView view = chip.session.write("edit");
@@ -1114,7 +1156,7 @@ TEST(Update, RandomEditsOfEveryKind)
             }
         };
 
-        ok(estimate(chip.ctx, {}));
+        ok(estimate(chip.ctx, options));
         for (int round = 0; round < 60; ++round)
         {
             for (std::size_t edits = 1 + below(3); edits > 0; --edits)
@@ -1127,10 +1169,13 @@ TEST(Update, RandomEditsOfEveryKind)
                         ok(chip.session.write().redo());
                 }
             partial += !ok(update(chip.ctx)).front().full;
-            chip.expect_right();
+            chip.expect_right(options);
             if (testing::Test::HasFailure())
                 return;
         }
     }
     EXPECT_GT(partial, 1000u);
 }
+
+TEST(Update, RandomEditsOfEveryKind) { random_edits_of_every_kind(false); }
+TEST(Update, RandomEditsOfEveryKindNearMetal) { random_edits_of_every_kind(true); }

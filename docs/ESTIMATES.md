@@ -27,6 +27,7 @@ cells to the netlist.
    - ohms per micron: `RESISTANCE RPERSQ` / `WIDTH`
    - farads per micron: `CAPMULTIPLIER` x (`CAPACITANCE CPERSQDIST` x `WIDTH`
      + 2 x `EDGECAPACITANCE`)
+   - from a model, what [nearby metal](#nearby-metal) adds
    - a via: the cut layer's `RESISTANCE`, or that of a default `VIA` through
      it. There's one wherever a branch turns or changes layer, and a stack of
      them from each pin up to its wires.
@@ -36,7 +37,8 @@ cells to the netlist.
 All the capacitance is to ground. The corner's `resistance_scale` and
 `capacitance_scale` are left for the reader to apply, as with SPEF.
 
-`rcx_report_layers` prints them, here from an LEF:
+`rcx_report_layers` prints them, here from an LEF (a model that depends on nearby
+metal has three more columns):
 
 ```
 Layer        Direction    Width um       Ohm/um        fF/um    Via ohm     Via fF  Branches
@@ -52,6 +54,35 @@ TopMetal2    horizontal          2      0.00725      0.09006          -         
 Look through it first: one wrong value in the LEF, such as a layer with a tenth
 of its neighbours' capacitance, is wrong for every branch on that layer.
 
+## Nearby metal
+
+With a model that says what the metal around a wire adds to its capacitance,
+`rcx_estimate` measures that metal on a grid over the die, layer by layer. A
+grid cell is 30 tracks of the lowest signal layer wide, or more on a die that
+would have over 2 million cells. In each it works out, to the nearest 1%:
+
+- **the share of the tracks in use**: the length of the wires estimated for all
+  the nets, against the tracks that the power grid leaves. The long sides of a
+  strap count as wires too, as one runs beside them.
+- **the share of the layer covered**, by those wires and the power grid.
+
+A wire gets the capacitance for the tracks in use on its own layer, and for
+the metal on the layers above and below, cell by cell along its length.
+
+The power grid is the layout's special wiring (DEF `SPECIALNETS`), and that of
+placed blocks with a layout of their own. If it isn't drawn yet, give each
+layer's straps, power and ground together:
+
+```tcl
+# M8 and M9 have a 2 um strap every 10 um, M5 a 0.4 um one every 5 um
+rcx_estimate -model n7 -power_layers {{M9 2 10} {M8 2 10} {M5 0.4 5}}
+```
+
+On those layers they take the place of what is drawn.
+
+Not counted: vias, metal inside cells (a model's numbers include the usual
+amount), metal fill, and the wires of nets that have no estimate.
+
 ## Options
 
 | Option | Default |
@@ -62,6 +93,7 @@ of its neighbours' capacitance, is wrong for every branch on that layer.
 | `-min_layer` | the second routing layer |
 | `-max_layer` | the third from the top, as the top two are taken to be for power; the top one when there are four or fewer |
 | `-pair_lengths` | `{15 120}`: the branch lengths, in microns, that move a branch to the next pair up. A process with more pairs can have more |
+| `-power_layers` | none: the power grid is what the layout has. See above |
 | `-max_segment` | 50 um; at least 1 |
 | `-replace` | off: nets that already have RC from something else, such as SPEF, keep it |
 
@@ -130,9 +162,15 @@ run. What each kind of edit costs:
 | a pin reconnected, or a net's use changed | the nets it leaves and joins |
 | rcx's own RC changed or deleted by something else, or by undo | that net |
 | a top port moved, renamed or reconnected | the nets with top ports |
+| special wiring drawn, changed or deleted, with a model that depends on nearby metal | the nets near it |
+| the die area, with such a model | all |
 | a cell's LEF pins or size, a layer or via value, the model | all |
 | a hierarchical block's netlist, or a placed block with its own layout | all |
 | more than 65,536 edits since the last run, or a file read | all |
+
+With a model that depends on nearby metal, each edit also reaches the nets near
+a wire that came, went or moved, if a share changed by enough to round
+differently.
 
 On a design of a million cells, on a desktop PC, the first estimate takes about
 2 seconds and 2 GB, and an update after moving one cell well under a
@@ -151,8 +189,9 @@ RC corners and parasitics aren't saved by `write_db`, nor are models. After
 ## What it leaves out
 
 - Coupling between nets, and so crosstalk.
-- What is near a wire: other nets' wires, the power grid and metal fill. A
-  layer's capacitance is one number for all surroundings.
+- What is near a wire, unless a model says what it adds: with the LEF's values
+  a layer's capacitance is one number for all surroundings.
+- Metal fill.
 - Congestion: a router may detour or use other layers.
 - Wider wires and spacing rules on chosen nets.
 - Power and ground nets, and nets with one pin.

@@ -2,6 +2,7 @@
 // that make a context for the console's session and call the core.
 
 #include "rcx/estimate.hpp"
+#include "rcx/nearby_metal.hpp"
 
 #include <le/extension_tcl.hpp>
 
@@ -10,6 +11,7 @@
 #include <format>
 #include <map>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <utility>
 
@@ -69,6 +71,24 @@ namespace
         }
     }
 
+    // "name width pitch" for each layer, on lines of their own.
+    std::vector<rcx::PowerLayer> power_layers(const char *text)
+    {
+        std::vector<rcx::PowerLayer> layers;
+        std::istringstream lines(text);
+        for (std::string line; std::getline(lines, line);)
+        {
+            // The name last, as it's the one that may hold a space.
+            char *end = nullptr;
+            rcx::PowerLayer layer;
+            layer.width_um = std::strtod(line.c_str(), &end);
+            layer.pitch_um = std::strtod(end, &end);
+            layer.layer = *end == ' ' ? end + 1 : end;
+            layers.push_back(std::move(layer));
+        }
+        return layers;
+    }
+
     std::string model_name(const std::string &model, const std::string &corner)
     {
         return corner.empty() ? "model " + model : std::format("model {} at {}", model, corner);
@@ -100,7 +120,7 @@ namespace
 }
 
 int rcx_estimate_cmd(const char *corner, const char *model, const char *model_corner, const char *min_layer, const char *max_layer,
-                     const char *pair_lengths, double max_segment, int replace)
+                     const char *pair_lengths, const char *power_layers_text, double max_segment, int replace)
 {
     le::ext::ExtensionContext ctx = context();
     const auto report = rcx::estimate(ctx, {.corner = corner,
@@ -110,6 +130,7 @@ int rcx_estimate_cmd(const char *corner, const char *model, const char *model_co
                                             .max_segment_um = max_segment,
                                             .model = model,
                                             .model_corner = model_corner,
+                                            .power_layers = power_layers(power_layers_text),
                                             .replace = replace != 0});
     if (!report)
         return fail(ctx, report.error());
@@ -147,8 +168,13 @@ int rcx_report_layers_cmd(const char *model, const char *model_corner, const cha
                                         .model_corner = model_corner});
     if (!wires)
         return fail(ctx, wires.error());
-    std::string text = std::format("{:<12} {:<10} {:>10} {:>12} {:>12} {:>10} {:>10}  {}\n", "Layer", "Direction", "Width um", "Ohm/um", "fF/um",
-                                   "Via ohm", "Via fF", "Branches");
+    // What nearby metal adds, if anything does.
+    const bool metal = rcx::NearbyMetal::matters(*wires);
+    const auto added = [&](const auto &beside, const auto &above, const auto &below) {
+        return metal ? std::format(" {:>10} {:>10} {:>10}", beside, above, below) : std::string{};
+    };
+    std::string text = std::format("{:<12} {:<10} {:>10} {:>12} {:>12}{} {:>10} {:>10}  {}\n", "Layer", "Direction", "Width um", "Ohm/um", "fF/um",
+                                   added("+ beside", "+ above", "+ below"), "Via ohm", "Via fF", "Branches");
     for (std::size_t i = 0; i < wires->layers.size(); ++i)
     {
         const rcx::WireLayer &layer = wires->layers[i];
@@ -164,8 +190,9 @@ int rcx_report_layers_cmd(const char *model, const char *model_corner, const cha
         }
         const char *direction = layer.direction == le::RoutingDirection::H ? "horizontal" : layer.direction == le::RoutingDirection::V ? "vertical" : "-";
         const bool top = i >= wires->via_ohms.size();
-        text += std::format("{:<12} {:<10} {:>10.4g} {:>12.4g} {:>12.4g} {:>10} {:>10}  {}\n", layer.name, direction, layer.width_um, layer.ohms,
-                            layer.farads * 1e15, top ? "-" : std::format("{:.4g}", wires->via_ohms[i]),
+        const auto shown = [](double farads) { return std::format("{:.4g}", farads * 1e15); };
+        text += std::format("{:<12} {:<10} {:>10.4g} {:>12.4g} {:>12.4g}{} {:>10} {:>10}  {}\n", layer.name, direction, layer.width_um, layer.ohms,
+                            layer.farads * 1e15, added(shown(layer.farads_beside), shown(layer.farads_above), shown(layer.farads_below)), top ? "-" : std::format("{:.4g}", wires->via_ohms[i]),
                             top ? "-" : std::format("{:.4g}", wires->via_farads[i] * 1e15), branches);
     }
     ctx.data<Buffers>().messages = std::move(text);
@@ -206,13 +233,17 @@ int rcx_model_units_cmd(const char *length, const char *resistance, const char *
     return 0;
 }
 
-int rcx_model_layer_cmd(const char *name, double width, double resistance, double capacitance)
+int rcx_model_layer_cmd(const char *name, double width, double resistance, double capacitance, double beside, double above, double below)
 {
     return add_to_model([&](rcx::Model &model, const Units &units) {
+        const double femtofarads = units.femtofarads / units.um;
         return rcx::add_layer(model, {.name = name,
-                                 .width_um = width * units.um,
-                                 .ohms = resistance * units.ohms / units.um,
-                                 .femtofarads = capacitance * units.femtofarads / units.um});
+                                      .width_um = width * units.um,
+                                      .ohms = resistance * units.ohms / units.um,
+                                      .femtofarads = capacitance * femtofarads,
+                                      .beside_femtofarads = beside * femtofarads,
+                                      .above_femtofarads = above * femtofarads,
+                                      .below_femtofarads = below * femtofarads});
     });
 }
 

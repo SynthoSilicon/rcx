@@ -5,6 +5,7 @@ le_add_extension(rcx
     CORE_SOURCES
         src/estimate.cpp
         src/model.cpp
+        src/nearby_metal.cpp
         src/network.cpp
         src/placed_pins.cpp
         src/steiner.cpp
@@ -14,6 +15,7 @@ le_add_extension(rcx
     TESTS
         tests/unit/estimate_test.cpp
         tests/unit/model_test.cpp
+        tests/unit/nearby_metal_test.cpp
         tests/unit/network_test.cpp
         tests/unit/placed_pins_test.cpp
         tests/unit/steiner_test.cpp

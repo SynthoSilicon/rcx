@@ -3,6 +3,7 @@
 // routing layers and round numbers, so results can be worked out by hand.
 
 #include "rcx/estimate.hpp"
+#include "rcx/model.hpp"
 
 #include <le/parasitics.hpp>
 
@@ -27,9 +28,31 @@ namespace rcx::test
             return std::move(*value);
     }
 
+    // The Chip's LEF values, and as much again and more from nearby metal: a
+    // micron of wire gets 0.2 fF from full tracks beside it, and 0.1 and
+    // 0.05 fF from covered layers above and below.
+    inline Model dense_model(const std::string &name = "dense")
+    {
+        Model model{.name = name, .layers = {}, .vias = {}, .corners = {}};
+        for (int i = 1; i <= 8; ++i)
+        {
+            const bool wide = i >= 6;
+            model.layers.push_back({.name = "M" + std::to_string(i),
+                                    .width_um = wide ? 0.2 : 0.1,
+                                    .ohms = wide ? 0.25 : i >= 4 ? 1.0 : 2.0,
+                                    .femtofarads = 0.11,
+                                    .beside_femtofarads = 0.2,
+                                    .above_femtofarads = 0.1,
+                                    .below_femtofarads = 0.05});
+            if (i > 1)
+                model.vias.push_back({.name = "V" + std::to_string(i - 1), .ohms = 5.0});
+        }
+        return model;
+    }
+
     // 1000 dbu per micron. Routing layers M1 to M8: odd ones horizontal, even
     // ones vertical. Per micron: M1 to M3 2 ohm, M4 and M5 1 ohm, M6 to M8
-    // 0.25 ohm, all 0.11 fF. Every via 5 ohm.
+    // 0.25 ohm, all 0.11 fF. Every via 5 ohm. Tracks are two widths apart.
     struct Chip
     {
         static constexpr double kFaradsPerUm = 0.11e-15;
@@ -63,6 +86,7 @@ namespace rcx::test
                                                      .type = "ROUTING",
                                                      .direction = i % 2 ? le::RoutingDirection::H : le::RoutingDirection::V,
                                                      .width = wide ? 200 : 100,
+                                                     .pitch = wide ? 400 : 200,
                                                      .resistance = wide ? 0.05 : i >= 4 ? 0.1 : 0.2,
                                                      .capacitance = 1e-4,
                                                      .edge_cap = wide ? 4.5e-5 : 5e-5}));
@@ -183,6 +207,34 @@ namespace rcx::test
         {
             const le::PlacementId id = placement(name);
             ok(session.write("edit").delete_placement(id));
+        }
+
+        // A model, in both contexts: the second one's estimates are what
+        // updates are compared with.
+        void set(const Model &model)
+        {
+            ok(set_model(ctx, model));
+            ok(set_model(fresh, model));
+        }
+
+        // The top Layout's die area, which nearby metal is measured over.
+        le::ShapeId die(const le::Rect &box)
+        {
+            le::ShapeData data{.owner = le::ShapeOwner::layout(layout)};
+            data.rects = std::vector<le::Rect>{box};
+            return ok(session.write("edit").create_shape(std::move(data)));
+        }
+
+        // Special wiring in a Layout: a rectangle on a routing layer.
+        le::ShapeId strap(le::LayoutId in, const std::string &layer, const le::Rect &box, bool special = true)
+        {
+            le::WriteView view = session.write("edit");
+            le::RouteId route = view.root().get_route_by_name(in, "VDD");
+            if (!view.root().get_route(route))
+                route = ok(view.create_route({.layout = in, .name = "VDD"}));
+            le::ShapeData data{.owner = le::ShapeOwner::route(route), .layer = layers.at(layer), .is_special = special};
+            data.rects = std::vector<le::Rect>{box};
+            return ok(view.create_shape(std::move(data)));
         }
 
         // rcx's network of a net of the top, at the only corner.

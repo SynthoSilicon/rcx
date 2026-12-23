@@ -61,10 +61,14 @@ namespace rcx
             .and_then([&] { return check_value("its width", layer.width_um); })
             .and_then([&] { return check_value("its resistance", layer.ohms); })
             .and_then([&] { return check_value("its capacitance", layer.femtofarads); })
+            .and_then([&] { return check_value("what metal beside it adds", layer.beside_femtofarads, true); })
+            .and_then([&] { return check_value("what metal above it adds", layer.above_femtofarads, true); })
+            .and_then([&] { return check_value("what metal below it adds", layer.below_femtofarads, true); })
             .and_then([&]() -> std::expected<void, std::string> {
-                if (layer.femtofarads < kLeastFemtofarads || layer.femtofarads > kMostFemtofarads)
+                const double most = layer.femtofarads + layer.beside_femtofarads + layer.above_femtofarads + layer.below_femtofarads;
+                if (layer.femtofarads < kLeastFemtofarads || most > kMostFemtofarads)
                     return std::unexpected(std::format("its capacitance is {:g} fF per micron, where wires have about 0.05 to 0.5: check the unit",
-                                                       layer.femtofarads));
+                                                       layer.femtofarads < kLeastFemtofarads ? layer.femtofarads : most));
                 model.layers.push_back(std::move(layer));
                 return {};
             });
@@ -127,8 +131,14 @@ namespace rcx
         // The units are those the values are kept in, so that none is scaled.
         std::string text = std::format("rcx_model {} {{\n    rcx_units -length um -resistance ohm -capacitance fF\n", word(model.name));
         for (const ModelLayer &layer : model.layers)
-            text += std::format("    rcx_layer {} -width {} -resistance {} -capacitance {}\n", word(layer.name), layer.width_um, layer.ohms,
+        {
+            text += std::format("    rcx_layer {} -width {} -resistance {} -capacitance {}", word(layer.name), layer.width_um, layer.ohms,
                                 layer.femtofarads);
+            if (layer.beside_femtofarads > 0.0 || layer.above_femtofarads > 0.0 || layer.below_femtofarads > 0.0)
+                text += std::format(" -beside_capacitance {} -above_capacitance {} -below_capacitance {}", layer.beside_femtofarads,
+                                    layer.above_femtofarads, layer.below_femtofarads);
+            text += '\n';
+        }
         for (const ModelVia &via : model.vias)
             text += std::format("    rcx_via {} -resistance {} -capacitance {}\n", word(via.name), via.ohms, via.femtofarads);
         for (const ModelCorner &corner : model.corners)

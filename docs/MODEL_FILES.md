@@ -34,7 +34,8 @@ rcx_report_layers -model n45 -model_corner typ
 - **`rcx_layer`** gives a routing layer's R and C for each unit of a wire's
   length, at the width given. The resistance is not per square. The
   capacitance is all of a wire's: to the ground and to its neighbours, both
-  sides, for typical surroundings.
+  sides. It's one number for typical surroundings, or depends on
+  [nearby metal](#nearby-metal).
 - **`rcx_via`** gives the R and C of one via, by its cut layer. A via's
   capacitance is on top of the wires' and is 0 if left out.
 - **`rcx_corner`** multiplies every R and every C, by 1 if left out. A model
@@ -56,10 +57,35 @@ rcx_model n7 {
 close $file
 ```
 
+## Nearby metal
+
+A wire among others has more capacitance than one by itself. Three more options
+of `rcx_layer` say how much, for each unit of a wire's length; `-capacitance`
+is then that of a wire with no other near it:
+
+| Option | Added if |
+|---|---|
+| `-beside_capacitance` | all the tracks beside the wire are in use |
+| `-above_capacitance` | the layer above is covered with metal |
+| `-below_capacitance` | the layer below is covered with metal |
+
+```tcl
+    rcx_layer metal3 -width 0.07 -resistance 3.48 -capacitance 0.062 \
+        -beside_capacitance 0.071 -above_capacitance 0.024 -below_capacitance 0.030
+```
+
+Where a third of the tracks are in use, a third of `-beside_capacitance` is
+added, and so on. An estimate counts what is in use from the wires it has
+estimated for every net and the power grid:
+[ESTIMATES.md](ESTIMATES.md#nearby-metal). The same model then works for a
+full design and a sparse one, and for one power grid and another.
+
+Left out, each is 0. A model where all are 0 ignores nearby metal.
+
 ## What is checked
 
-Each value must be a number above 0 (a via's capacitance may be 0), and each
-name given once. A capacitance below 0.001 or above 10 fF per micron is refused,
+Each value must be a number above 0 (a via's capacitance, and what nearby metal
+adds, may be 0), and each name given once. A capacitance below 0.001 or above 10 fF per micron is refused,
 as its unit must be wrong. An error says where it is:
 
 ```
@@ -77,6 +103,8 @@ made earlier is still there, unchanged.
   it isn't in the model.
 - A layer's `-width` must be its `WIDTH` in the LEF, if it has one: another
   means that the model is for another process.
+- With nearby metal, the layout needs a die area, and the layers that wires go
+  on a `PITCH` in the LEF.
 
 ## Which corner
 

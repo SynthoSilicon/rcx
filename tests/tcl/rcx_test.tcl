@@ -172,6 +172,50 @@ expect "nothing changed" [rcx_update] 0
 make_model m 6 {catch {rcx_model n {}}}
 expect "a caught error" [rcx_update] 0
 
+# Nearby metal: 1 fF a micron if the layer below is covered. The strap on M2,
+# from x = 1 to 11, covers 5 of the 6 um of each of the first two grid cells:
+# 83%, and 85% of the first with 5 um of the net `in` beside it. n1 runs over
+# it from x = 1.5 to 12.5 on M3, 4.5 um in the first cell.
+proc make_near {name below} {
+    rcx_model $name {
+        rcx_units -length nm -resistance kohm -capacitance aF
+        foreach layer {M1 M2 M3} {
+            rcx_layer $layer -width 100 -resistance 3e-6 -capacitance 0.22 -below_capacitance $below
+        }
+        rcx_via V1 -resistance 0.004
+        rcx_via V2 -resistance 0.004
+    }
+}
+make_near near 1
+rcx_report_layers -model near
+expect "a corner" [rcx_estimate -rc_corner near -model near] rc_corner:near
+expect_near "C over the strap" [total .cap_farads n1 near] [expr {1e-3 * (11 * 0.22 + 4.5 * 0.85 + 6 * 0.83)}]
+rcx_write_model near $path
+source $path
+expect "the same model" [rcx_update] 0
+make_near near 2
+rcx_update
+expect_near "C over the strap" [total .cap_farads n1 near] [expr {1e-3 * (11 * 0.22 + 2 * (4.5 * 0.85 + 6 * 0.83))}]
+make_near near 1
+# Straps that aren't drawn, in place of the one that is.
+expect "a corner" [rcx_estimate -rc_corner near -model near -power_layers {{layer:M2 1 4}}] rc_corner:near
+expect_near "C over straps" [total .cap_farads n1 near] [expr {1e-3 * (11 * 0.22 + 4.5 * 0.26 + 6.5 * 0.25)}]
+expect "a corner" [rcx_estimate -rc_corner near -model near -power_layers {{M1 0.5 2}}] rc_corner:near
+expect_near "C over the strap" [total .cap_farads n1 near] [expr {1e-3 * (11 * 0.22 + 4.5 * 0.85 + 6 * 0.83)}]
+delete_route [get_routes VDD]
+rcx_update
+expect_near "C over the net in" [total .cap_farads n1 near] [expr {1e-3 * (11 * 0.22 + 4.5 * 0.01)}]
+undo
+undo
+rcx_update
+expect_near "C over the strap again" [total .cap_farads n1 near] [expr {1e-3 * (11 * 0.22 + 4.5 * 0.85 + 6 * 0.83)}]
+foreach layers {M1 {{M1 1}} {{M1 1 2 3}} {{M1 wide 2}} {{M1 1 NaN}} {"{M1 1 2}x 1 2"}} {
+    expect_error $layers "rcx_estimate: -power_layers takes a list of {layer width pitch}*" {rcx_estimate -rc_corner near -model near -power_layers $layers}
+}
+expect_error "a power layer" "rcx_estimate: power layer M9 isn't a routing layer" {rcx_estimate -rc_corner near -model near -power_layers {{M9 1 2}}}
+expect_error "a power layer" "rcx_estimate: power layer M1 needs a width above 0 and a wider pitch, not 2 and 1 um" {rcx_estimate -rc_corner near -model near -power_layers {{M1 2 1}}}
+expect_error "a power layer" "rcx_estimate: power layers need a model*" {rcx_estimate -rc_corner near -power_layers {{M1 1 2}}}
+
 # Each thing a command can get wrong, and the line it's on.
 foreach {pattern command} {
     "rcx_units: -length is um or nm, not mm" {rcx_units -length mm -resistance ohm -capacitance fF}
@@ -190,6 +234,9 @@ foreach {pattern command} {
     "rcx_layer M1: -resistance takes a number, got \"NaN\"" {rcx_layer M1 -width 1 -resistance NaN -capacitance 1}
     "rcx_layer M1: unknown option -height" {rcx_layer M1 -height 1}
     "rcx_layer M1: its capacitance is 1000 fF per micron*check the unit" {rcx_layer M1 -width 1 -resistance 1 -capacitance 1000}
+    "rcx_layer M1: what metal above it adds must be a number of 0 or more, not -1" {rcx_layer M1 -width 1 -resistance 1 -capacitance 1 -above_capacitance -1}
+    "rcx_layer M1: -beside_capacitance takes a number, got \"x\"" {rcx_layer M1 -width 1 -resistance 1 -capacitance 1 -beside_capacitance x}
+    "rcx_layer M1: its capacitance is 11 fF per micron*check the unit" {rcx_layer M1 -width 1 -resistance 1 -capacitance 1 -beside_capacitance 10}
     "rcx_layer M1: its width must be a number above 0, not inf" {rcx_layer M1 -width Inf -resistance 1 -capacitance 1}
     "rcx_via V1: needs -resistance" {rcx_via V1}
     "rcx_via V1: its capacitance must be a number of 0 or more, not -1" {rcx_via V1 -resistance 1 -capacitance -1}
@@ -199,7 +246,7 @@ foreach {pattern command} {
         rcx_units -length um -resistance ohm -capacitance fF
         $command"]
 }
-expect_error "no such model" "*there is no model n: there is m" {rcx_write_model n $path}
+expect_error "no such model" "*there is no model n: there is m, near" {rcx_write_model n $path}
 foreach {line text} {
     5 "# A comment\nrcx_model n {\n    rcx_units -length um -resistance ohm -capacitance fF\n\n    rcx_via V1\n}"
     7 "rcx_model \\\n  n \\\n  {\n    rcx_units -length um \\\n       -resistance ohm \\\n       -capacitance fF\n    rcx_via V1\n}"

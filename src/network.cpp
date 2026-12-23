@@ -32,9 +32,20 @@ namespace rcx
         class Builder
         {
         public:
-            Builder(std::span<const Terminal> terminals, const Wires &wires, double max_segment_um)
-                : terminals_(terminals), wires_(wires), max_segment_(max_segment_um * wires.dbu_per_um)
+            Builder(std::span<const Terminal> terminals, const Wires &wires, double max_segment_um, const NearbyMetal *metal)
+                : terminals_(terminals), wires_(wires), max_segment_(max_segment_um * wires.dbu_per_um), metal_(metal)
             {
+            }
+
+            std::vector<Span> spans()
+            {
+                place_points();
+                route();
+                std::vector<Span> spans;
+                spans.reserve(wires_out_.size());
+                for (const Wire &wire : wires_out_)
+                    spans.push_back({.layer = wire.layer, .from = points_[wire.from], .to = points_[wire.to]});
+                return spans;
             }
 
             Network build()
@@ -151,15 +162,16 @@ namespace rcx
                 const WireLayer &layer = wires_.layers[wire.layer];
                 const double length_um = double(wire.length) / wires_.dbu_per_um;
                 const std::int64_t segments = std::max<std::int64_t>(1, std::int64_t(std::ceil(double(wire.length) / max_segment_)));
-                const double ohms = layer.ohms * length_um / double(segments), farads = layer.farads * length_um / double(segments);
+                const double ohms = layer.ohms * length_um / double(segments), alone = layer.farads * length_um / double(segments);
                 const le::Point from = points_[wire.from], to = points_[wire.to];
+                le::Point start = from;
                 std::uint32_t last = node_at(wire.from, wire.layer);
                 for (std::int64_t segment = 1; segment <= segments; ++segment)
                 {
-                    const std::uint32_t next =
-                        segment == segments
-                            ? node_at(wire.to, wire.layer)
-                            : add_node({from.x + (to.x - from.x) * segment / segments, from.y + (to.y - from.y) * segment / segments});
+                    const le::Point end{from.x + (to.x - from.x) * segment / segments, from.y + (to.y - from.y) * segment / segments};
+                    const std::uint32_t next = segment == segments ? node_at(wire.to, wire.layer) : add_node(end);
+                    const double farads = alone + (metal_ ? metal_->farads({.layer = wire.layer, .from = start, .to = end}) : 0.0);
+                    start = end;
                     add_resistor(last, next, ohms);
                     farads_[last] += farads / 2.0;
                     farads_[next] += farads / 2.0;
@@ -184,6 +196,7 @@ namespace rcx
             std::span<const Terminal> terminals_;
             const Wires &wires_;
             double max_segment_;
+            const NearbyMetal *metal_;
             Network out_;
             std::vector<le::Point> points_;
             std::vector<std::uint32_t> terminal_points_;
@@ -194,8 +207,13 @@ namespace rcx
         };
     }
 
-    Network build_network(std::span<const Terminal> terminals, const Wires &wires, double max_segment_um)
+    Network build_network(std::span<const Terminal> terminals, const Wires &wires, double max_segment_um, const NearbyMetal *metal)
     {
-        return Builder(terminals, wires, max_segment_um).build();
+        return Builder(terminals, wires, max_segment_um, metal).build();
+    }
+
+    std::vector<Span> wire_spans(std::span<const Terminal> terminals, const Wires &wires)
+    {
+        return Builder(terminals, wires, 0.0, nullptr).spans();
     }
 }

@@ -1,0 +1,313 @@
+#include "rcx/nearby_metal.hpp"
+
+#include <cmath>
+#include <cstdlib>
+#include <format>
+#include <limits>
+
+namespace rcx
+{
+    namespace
+    {
+        bool used(const Wires &wires, std::uint32_t layer)
+        {
+            return std::ranges::any_of(wires.pairs, [&](const LayerPair &pair) { return pair.horizontal == layer || pair.vertical == layer; });
+        }
+
+        // Fixed metal never leaves less of a cell than this for wires: the
+        // rest would fill up with the first one.
+        constexpr double kLeastFree = 0.1;
+    }
+
+    bool NearbyMetal::matters(const Wires &wires)
+    {
+        for (std::uint32_t i = 0; i < wires.layers.size(); ++i)
+            if (const WireLayer &layer = wires.layers[i];
+                used(wires, i) && (layer.farads_beside > 0.0 || layer.farads_above > 0.0 || layer.farads_below > 0.0))
+                return true;
+        return false;
+    }
+
+    std::expected<NearbyMetal, std::string> NearbyMetal::make(const le::Rect &die, const Wires &wires)
+    {
+        const std::int64_t width = die.ur.x - die.ll.x, height = die.ur.y - die.ll.y;
+        if (width <= 0 || height <= 0)
+            return std::unexpected("the layout has no die area, which the model's nearby metal is measured over");
+        std::uint32_t lowest = std::numeric_limits<std::uint32_t>::max(), highest = 0;
+        for (const LayerPair &pair : wires.pairs)
+        {
+            lowest = std::min({lowest, pair.horizontal, pair.vertical});
+            highest = std::max({highest, pair.horizontal, pair.vertical});
+        }
+        NearbyMetal metal;
+        metal.first_ = lowest > 0 ? lowest - 1 : 0;
+        for (std::uint32_t i = metal.first_; i <= std::min<std::size_t>(highest + 1, wires.layers.size() - 1); ++i)
+        {
+            const WireLayer &wire = wires.layers[i];
+            if (used(wires, i) && wire.pitch_um <= 0.0)
+                return std::unexpected(std::format("layer {} has no PITCH (update_layer -pitch), which the model needs to tell how full it is", wire.name));
+            const double per_step = 1.0 / (wires.dbu_per_um * kSteps);
+            metal.layers_.push_back({.width = wire.width_um * wires.dbu_per_um,
+                                     .pitch = wire.pitch_um * wires.dbu_per_um,
+                                     .beside = wire.farads_beside * per_step,
+                                     .above = wire.farads_above * per_step,
+                                     .below = wire.farads_below * per_step,
+                                     .horizontal = wire.direction == le::RoutingDirection::H});
+        }
+        metal.die_ = die;
+        const double tracks = double(kTracks) * wires.layers[lowest].pitch_um * wires.dbu_per_um;
+        metal.size_ = std::max<std::int64_t>(1, std::llround(std::max(tracks, std::sqrt(double(width) * double(height) / double(kMostCells)))));
+        metal.columns_ = std::max<std::int64_t>(1, (width + metal.size_ / 2) / metal.size_);
+        metal.rows_ = std::max<std::int64_t>(1, (height + metal.size_ / 2) / metal.size_);
+        const std::size_t cells = metal.layers_.size() * std::size_t(metal.cells_per_layer());
+        metal.lengths_.resize(cells);
+        metal.fixed_area_.resize(cells);
+        metal.fixed_tracks_.resize(cells);
+        metal.beside_.resize(cells);
+        metal.covered_.resize(cells);
+        metal.changed_.resize(cells);
+        return metal;
+    }
+
+    // Calls each(cell of layer 0, length) for the cells a wire runs through.
+    template <class Each>
+    void NearbyMetal::walk(const Span &span, Each &&each) const
+    {
+        const bool across = span.from.y == span.to.y;
+        const auto [low, high] = across ? std::minmax(span.from.x, span.to.x) : std::minmax(span.from.y, span.to.y);
+        const std::int64_t start = across ? die_.ll.x : die_.ll.y;
+        const std::int64_t fixed = across ? row(span.from.y) : column(span.from.x);
+        const std::int64_t first = across ? column(low) : row(low), last = across ? column(high) : row(high);
+        // The first and last cells take what is outside the die.
+        for (std::int64_t i = first; i <= last; ++i)
+        {
+            const std::int64_t from = i == first ? low : start + i * size_, to = i == last ? high : start + (i + 1) * size_;
+            if (to > from)
+                each(across ? cell(0, i, fixed) : cell(0, fixed, i), to - from);
+        }
+    }
+
+    std::vector<NearbyMetal::Piece> NearbyMetal::pieces(std::span<const Span> spans) const
+    {
+        std::vector<std::pair<std::uint32_t, std::int64_t>> all;
+        for (const Span &span : spans)
+            if (const std::size_t at = slot(span.layer); at < layers_.size())
+                walk(span, [&](std::uint32_t cell, std::int64_t length) { all.emplace_back(cell + std::uint32_t(std::int64_t(at) * cells_per_layer()), length); });
+        std::ranges::sort(all);
+        std::vector<Piece> pieces;
+        for (std::size_t i = 0; i < all.size();)
+        {
+            std::int64_t length = 0;
+            const std::uint32_t cell = all[i].first;
+            for (; i < all.size() && all[i].first == cell; ++i)
+                length += all[i].second;
+            pieces.push_back({.cell = cell, .length = std::int32_t(std::min<std::int64_t>(length, std::numeric_limits<std::int32_t>::max()))});
+        }
+        return pieces;
+    }
+
+    void NearbyMetal::count(std::span<const Piece> pieces, int sign)
+    {
+        for (const Piece &piece : pieces)
+        {
+            lengths_[piece.cell] += sign * std::int64_t(piece.length);
+            if (!all_touched_)
+                touched_.push_back(piece.cell);
+        }
+    }
+
+    void NearbyMetal::set_fixed(const FixedMetal &fixed)
+    {
+        for (std::uint32_t cell = 0; cell < lengths_.size(); ++cell)
+        {
+            const std::size_t at = cell / std::size_t(cells_per_layer());
+            if (const auto &straps = fixed.straps_[at])
+            {
+                fixed_area_[cell] = float(straps->first);
+                fixed_tracks_[cell] = float(straps->second);
+                continue;
+            }
+            fixed_area_[cell] = float(double(fixed.area_[cell]) / area(cell));
+            // A track is taken up from both sides.
+            fixed_tracks_[cell] = float(double(fixed.sides_[cell]) / 2.0 * layers_[at].pitch / area(cell));
+        }
+        all_touched_ = true;
+        touched_.clear();
+    }
+
+    double NearbyMetal::area(std::uint32_t cell) const
+    {
+        const std::int64_t at = std::int64_t(cell) % cells_per_layer(), column = at % columns_, row = at / columns_;
+        const std::int64_t width = column == columns_ - 1 ? die_.ur.x - die_.ll.x - column * size_ : size_;
+        const std::int64_t height = row == rows_ - 1 ? die_.ur.y - die_.ll.y - row * size_ : size_;
+        return double(width) * double(height);
+    }
+
+    void NearbyMetal::refresh()
+    {
+        for (const std::uint32_t cell : changed_cells_)
+            changed_[cell] = false;
+        changed_cells_.clear();
+        if (all_touched_)
+            for (std::uint32_t cell = 0; cell < lengths_.size(); ++cell)
+                work_out(cell);
+        else
+            for (const std::uint32_t cell : touched_)
+                work_out(cell);
+        touched_.clear();
+        all_touched_ = false;
+        started_ = true;
+    }
+
+    void NearbyMetal::work_out(std::uint32_t cell)
+    {
+        const std::size_t at = cell / std::size_t(cells_per_layer());
+        const Layer &layer = layers_[at];
+        const double length = double(lengths_[cell]) / area(cell), fixed = fixed_area_[cell];
+        const auto steps = [](double share) { return std::uint8_t(std::lround(std::clamp(share, 0.0, 1.0) * kSteps)); };
+        const std::uint8_t beside = steps((length * layer.pitch + fixed_tracks_[cell]) / std::max(1.0 - fixed, kLeastFree));
+        const std::uint8_t covered = steps(length * layer.width + fixed);
+        if (started_)
+        {
+            const std::uint32_t next = std::uint32_t(cells_per_layer());
+            if (beside != beside_[cell] && layer.beside > 0.0)
+                mark(cell);
+            if (covered != covered_[cell] && at > 0 && layers_[at - 1].above > 0.0)
+                mark(cell - next);
+            if (covered != covered_[cell] && at + 1 < layers_.size() && layers_[at + 1].below > 0.0)
+                mark(cell + next);
+        }
+        beside_[cell] = beside;
+        covered_[cell] = covered;
+    }
+
+    void NearbyMetal::mark(std::uint32_t cell)
+    {
+        if (changed_[cell])
+            return;
+        changed_[cell] = true;
+        changed_cells_.push_back(cell);
+    }
+
+    bool NearbyMetal::changed(std::span<const Piece> pieces) const
+    {
+        return !changed_cells_.empty() && std::ranges::any_of(pieces, [&](const Piece &piece) { return changed_[piece.cell]; });
+    }
+
+    double NearbyMetal::beside(std::uint32_t layer, le::Point at) const
+    {
+        const std::size_t in = slot(layer);
+        return in < layers_.size() ? double(beside_[cell(in, column(at.x), row(at.y))]) / kSteps : 0.0;
+    }
+
+    double NearbyMetal::covered(std::uint32_t layer, le::Point at) const
+    {
+        const std::size_t in = slot(layer);
+        return in < layers_.size() ? double(covered_[cell(in, column(at.x), row(at.y))]) / kSteps : 0.0;
+    }
+
+    double NearbyMetal::farads(const Span &span) const
+    {
+        const std::size_t at = slot(span.layer);
+        if (at == layers_.size())
+            return 0.0;
+        // Whole numbers, so that a wire gives the same from either end.
+        std::int64_t beside = 0, above = 0, below = 0;
+        const std::uint32_t next = std::uint32_t(cells_per_layer()), base = std::uint32_t(at) * next;
+        walk(span, [&](std::uint32_t cell, std::int64_t length) {
+            beside += length * beside_[base + cell];
+            if (at + 1 < layers_.size())
+                above += length * covered_[base + next + cell];
+            if (at > 0)
+                below += length * covered_[base - next + cell];
+        });
+        const Layer &layer = layers_[at];
+        return double(beside) * layer.beside + double(above) * layer.above + double(below) * layer.below;
+    }
+
+    FixedMetal::FixedMetal(const NearbyMetal &grid)
+        : grid_(grid), area_(grid.lengths_.size()), sides_(grid.lengths_.size()), straps_(grid.layers_.size())
+    {
+    }
+
+    void FixedMetal::add(std::uint32_t layer, const le::Rect &box)
+    {
+        const std::size_t slot = grid_.slot(layer);
+        if (slot == grid_.layers_.size() || box.ur.x <= box.ll.x || box.ur.y <= box.ll.y)
+            return;
+        add_area(slot, box, 1);
+        if (grid_.layers_[slot].horizontal)
+        {
+            add_side(slot, box.ll, {box.ur.x, box.ll.y});
+            add_side(slot, {box.ll.x, box.ur.y}, box.ur);
+        }
+        else
+        {
+            add_side(slot, box.ll, {box.ll.x, box.ur.y});
+            add_side(slot, {box.ur.x, box.ll.y}, box.ur);
+        }
+    }
+
+    void FixedMetal::add(std::uint32_t layer, std::span<const le::Point> outline)
+    {
+        const std::size_t slot = grid_.slot(layer);
+        if (slot == grid_.layers_.size() || outline.size() < 3)
+            return;
+        // The area is what is under the sides that run one way less what is
+        // under those that run the other way.
+        double twice = 0.0;
+        for (std::size_t i = 0; i < outline.size(); ++i)
+        {
+            const le::Point a = outline[i], b = outline[(i + 1) % outline.size()];
+            twice += double(b.x - a.x) * double(a.y + b.y - 2 * grid_.die_.ll.y);
+        }
+        for (std::size_t i = 0; i < outline.size(); ++i)
+        {
+            const le::Point a = outline[i], b = outline[(i + 1) % outline.size()];
+            if (a.x != b.x)
+                add_area(slot, {{std::min(a.x, b.x), grid_.die_.ll.y}, {std::max(a.x, b.x), std::max((a.y + b.y) / 2, grid_.die_.ll.y)}},
+                         (b.x > a.x) == (twice > 0.0) ? 1 : -1);
+            if (grid_.layers_[slot].horizontal ? a.y == b.y : a.x == b.x)
+                add_side(slot, a, b);
+        }
+    }
+
+    void FixedMetal::add_area(std::size_t slot, const le::Rect &box, int sign)
+    {
+        const le::Rect &die = grid_.die_;
+        const std::int64_t left = std::max(box.ll.x, die.ll.x), right = std::min(box.ur.x, die.ur.x);
+        const std::int64_t bottom = std::max(box.ll.y, die.ll.y), top = std::min(box.ur.y, die.ur.y);
+        if (left >= right || bottom >= top)
+            return;
+        const std::int64_t size = grid_.size_;
+        for (std::int64_t row = grid_.row(bottom), last = grid_.row(top); row <= last; ++row)
+        {
+            const std::int64_t low = std::max(bottom, die.ll.y + row * size), high = row == last ? top : die.ll.y + (row + 1) * size;
+            for (std::int64_t column = grid_.column(left), end = grid_.column(right); column <= end; ++column)
+            {
+                const std::int64_t from = std::max(left, die.ll.x + column * size), to = column == end ? right : die.ll.x + (column + 1) * size;
+                area_[grid_.cell(slot, column, row)] += sign * (to - from) * (high - low);
+            }
+        }
+    }
+
+    void FixedMetal::add_side(std::size_t slot, le::Point from, le::Point to)
+    {
+        // A side on the edge of the die or outside it has no tracks beside it.
+        const le::Rect &die = grid_.die_;
+        const bool across = from.y == to.y;
+        if (across ? from.y <= die.ll.y || from.y >= die.ur.y : from.x <= die.ll.x || from.x >= die.ur.x)
+            return;
+        const le::Point low{std::clamp(std::min(from.x, to.x), die.ll.x, die.ur.x), std::clamp(std::min(from.y, to.y), die.ll.y, die.ur.y)};
+        const le::Point high{std::clamp(std::max(from.x, to.x), die.ll.x, die.ur.x), std::clamp(std::max(from.y, to.y), die.ll.y, die.ur.y)};
+        grid_.walk({.layer = 0, .from = low, .to = high},
+                   [&](std::uint32_t cell, std::int64_t length) { sides_[cell + std::uint32_t(std::int64_t(slot) * grid_.cells_per_layer())] += length; });
+    }
+
+    void FixedMetal::set_straps(std::uint32_t layer, double width_um, double pitch_um, double dbu_per_um)
+    {
+        const std::size_t slot = grid_.slot(layer);
+        if (slot < grid_.layers_.size())
+            straps_[slot] = {width_um / pitch_um, grid_.layers_[slot].pitch / (pitch_um * dbu_per_um)};
+    }
+}

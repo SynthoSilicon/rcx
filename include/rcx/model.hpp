@@ -17,7 +17,12 @@ namespace rcx
         /// @brief That width. An estimate checks that it's the LEF's.
         double width_um = 0.0;
         double ohms = 0.0;
+        /// @brief With no other metal near, if the next three aren't 0; else
+        /// in typical surroundings.
         double femtofarads = 0.0;
+        /// @brief What is added if all the tracks beside a wire are in use, and
+        /// if the layer above or below it is covered; less in proportion.
+        double beside_femtofarads = 0.0, above_femtofarads = 0.0, below_femtofarads = 0.0;
 
         friend bool operator==(const ModelLayer &, const ModelLayer &) = default;
     };
