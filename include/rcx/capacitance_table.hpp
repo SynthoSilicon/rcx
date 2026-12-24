@@ -78,6 +78,13 @@ namespace rcx
     /// that can't be, a row that is missing or there twice.
     std::expected<CapacitanceTable, std::string> checked(CapacitanceTable table);
 
+    /// @brief What a checked table says of a wire in known surroundings.
+    /// Between two gaps that it has, in a straight line against 1 / gap, and
+    /// between two shares in a straight line. A gap below its smallest one
+    /// counts as that, and a share of a layer that solid metal hides, or that
+    /// the table has no column for, counts for nothing.
+    Capacitance capacitance(const CapacitanceTable &table, double gap_um, const std::array<double, kCovers> &covers);
+
     /// @brief A table from text: a line of column names, then one for each row.
     /// A gap is times `um`, a capacitance times `femtofarads`.
     std::expected<CapacitanceTable, std::string> parse_table(std::string_view text, double um, double femtofarads);

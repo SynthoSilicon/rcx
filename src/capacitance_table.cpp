@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cmath>
 #include <format>
+#include <functional>
 #include <tuple>
 #include <utility>
 
@@ -119,6 +120,77 @@ namespace rcx
                                 each(Row{.gap_um = gap, .above = a, .below = b, .above_2 = a2, .below_2 = b2});
         }
 
+        // Reads a checked table between its rows.
+        class Lookup
+        {
+        public:
+            explicit Lookup(const CapacitanceTable &table) : table_(table), gaps_(gaps(table))
+            {
+                for (std::size_t i = 0; i < kCovers; ++i)
+                {
+                    shares_[i] = values(table, Cover(i));
+                    has_[i] = !shares_[i].empty();
+                    if (shares_[i].empty())
+                        shares_[i] = {0.0};
+                }
+            }
+
+            // Those of a column, rising: 0 alone if there is no such column.
+            const std::vector<double> &shares(std::size_t cover) const { return shares_[cover]; }
+
+            Capacitance at(double gap_um, const std::array<double, kCovers> &covers) const
+            {
+                std::array<Between, 1 + kCovers> all;
+                all[0] = between(gaps_, std::max(gap_um, gaps_.front()), [](double gap) { return -1.0 / gap; });
+                for (std::size_t i = 0; i < kCovers; ++i)
+                    all[1 + i] = between(shares_[i], covers[i], std::identity{});
+                Capacitance sum;
+                for (unsigned corner = 0; corner < 1u << all.size(); ++corner)
+                {
+                    double weight = 1.0;
+                    std::array<double, 1 + kCovers> value{};
+                    for (std::size_t i = 0; i < all.size(); ++i)
+                    {
+                        const bool high = corner >> i & 1u;
+                        weight *= high ? all[i].weight : 1.0 - all[i].weight;
+                        value[i] = high ? all[i].high : all[i].low;
+                    }
+                    if (weight == 0.0)
+                        continue;
+                    const Row wanted{.gap_um = value[0],
+                                     .above = value[1],
+                                     .below = value[2],
+                                     .above_2 = has_[2] && value[1] < 1.0 ? std::optional(value[3]) : std::nullopt,
+                                     .below_2 = has_[3] && value[2] < 1.0 ? std::optional(value[4]) : std::nullopt};
+                    const Row &row = *std::ranges::lower_bound(table_.rows, key(wanted), {}, key);
+                    for (const auto part : kParts)
+                        sum.*part += weight * row.femtofarads.*part;
+                }
+                return sum;
+            }
+
+        private:
+            // The two values of a column that one is between, and the weight
+            // of the higher.
+            struct Between
+            {
+                double low = 0.0, high = 0.0, weight = 0.0;
+            };
+            static Between between(const std::vector<double> &all, double value, auto scale)
+            {
+                if (all.size() == 1)
+                    return {all.front(), all.front(), 0.0};
+                const std::size_t high = std::clamp<std::size_t>(std::size_t(std::ranges::upper_bound(all, value) - all.begin()), 1, all.size() - 1);
+                const double from = scale(all[high - 1]), to = scale(all[high]);
+                return {all[high - 1], all[high], (scale(value) - from) / (to - from)};
+            }
+
+            const CapacitanceTable &table_;
+            std::vector<double> gaps_;
+            std::array<std::vector<double>, kCovers> shares_;
+            std::array<bool, kCovers> has_{};
+        };
+
         std::vector<std::string_view> words(std::string_view line)
         {
             constexpr std::string_view kSpace = " \t\r\v\f";
@@ -224,6 +296,8 @@ namespace rcx
         return table;
     }
 
+    Capacitance capacitance(const CapacitanceTable &table, double gap_um, const std::array<double, kCovers> &covers) { return Lookup(table).at(gap_um, covers); }
+
     std::expected<CapacitanceTable, std::string> parse_table(std::string_view text, double um, double femtofarads)
     {
         CapacitanceTable table;
@@ -313,55 +387,35 @@ namespace rcx
 
     AveragedTable::AveragedTable(const CapacitanceTable &table, double width_um, double pitch_um)
     {
-        std::array<std::vector<double>, kCovers> shares;
+        const Lookup lookup(table);
         for (std::size_t i = 0; i < kCovers; ++i)
         {
-            shares[i] = values(table, Cover(i));
-            if (shares[i].empty())
-                shares[i] = {0.0};
+            const std::vector<double> &shares = lookup.shares(i);
             Column &column = covers_[i];
-            column.count = std::uint32_t(shares[i].size());
+            column.count = std::uint32_t(shares.size());
             combinations_ *= column.count;
             for (int step = 0; step <= kSteps && column.count > 1; ++step)
             {
                 const double share = double(step) / kSteps;
-                const std::size_t high = std::clamp<std::size_t>(std::size_t(std::ranges::upper_bound(shares[i], share) - shares[i].begin()), 1, column.count - 1);
-                const double low_share = shares[i][high - 1];
-                column.places[std::size_t(step)] = {.low = std::uint32_t(high - 1), .high = (share - low_share) / (shares[i][high] - low_share)};
+                const std::size_t high = std::clamp<std::size_t>(std::size_t(std::ranges::upper_bound(shares, share) - shares.begin()), 1, column.count - 1);
+                const double low_share = shares[high - 1];
+                column.places[std::size_t(step)] = {.low = std::uint32_t(high - 1), .high = (share - low_share) / (shares[high] - low_share)};
             }
         }
 
-        const std::vector<double> all_gaps = gaps(table);
-        const bool has_above_2 = has(table, Cover::ABOVE_2), has_below_2 = has(table, Cover::BELOW_2);
         averages_.resize((kSteps + 1) * combinations_);
         std::size_t combination = 0;
-        for (const double above : shares[0])
-            for (const double below : shares[1])
-                for (const double above_2 : shares[2])
-                    for (const double below_2 : shares[3])
+        for (const double above : lookup.shares(0))
+            for (const double below : lookup.shares(1))
+                for (const double above_2 : lookup.shares(2))
+                    for (const double below_2 : lookup.shares(3))
                     {
-                        const auto at_gap = [&](double gap) {
-                            const Row wanted{.gap_um = gap,
-                                             .above = above,
-                                             .below = below,
-                                             .above_2 = has_above_2 && above < 1.0 ? std::optional(above_2) : std::nullopt,
-                                             .below_2 = has_below_2 && below < 1.0 ? std::optional(below_2) : std::nullopt};
-                            return std::ranges::lower_bound(table.rows, key(wanted), {}, key)->femtofarads;
-                        };
                         // With the nearest wire on track 1 to kTracks, then
-                        // with none: in a straight line against 1 / gap.
+                        // with none.
                         std::array<Capacitance, kTracks + 1> tracks;
-                        for (int track = 1; track <= kTracks; ++track)
-                        {
-                            const double gap = std::max(track * pitch_um - width_um, all_gaps.front());
-                            const std::size_t high =
-                                std::min(std::size_t(std::ranges::upper_bound(all_gaps, gap) - all_gaps.begin()), all_gaps.size() - 1);
-                            const double weight = (1.0 / all_gaps[high - 1] - 1.0 / gap) / (1.0 / all_gaps[high - 1] - 1.0 / all_gaps[high]);
-                            const Capacitance near = at_gap(all_gaps[high - 1]), far = at_gap(all_gaps[high]);
-                            for (const auto part : kParts)
-                                tracks[std::size_t(track - 1)].*part = near.*part * (1.0 - weight) + far.*part * weight;
-                        }
-                        tracks[kTracks] = at_gap(CapacitanceTable::kNone);
+                        for (int track = 0; track <= kTracks; ++track)
+                            tracks[std::size_t(track)] =
+                                lookup.at(track == kTracks ? CapacitanceTable::kNone : (track + 1) * pitch_um - width_um, {above, below, above_2, below_2});
                         for (int step = 0; step <= kSteps; ++step)
                         {
                             const double used = double(step) / kSteps;

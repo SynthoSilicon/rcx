@@ -38,6 +38,7 @@ extractor that you trust.
 | `rcx_model` | Makes a model of a process's R and C, with `rcx_units`, `rcx_layer`, `rcx_via` and `rcx_corner` in its block |
 | `rcx_write_model` | Writes a model as a Tcl file |
 | `rcx_write_test_layout` | Writes a layout of wires and vias to extract, to make a model from |
+| `rcx_read_test_layout` | Makes a model from that layout's SPEF, and says how far it is from the wires that check it |
 
 `help <command>` in `le_shell` lists their options.
 

@@ -189,7 +189,7 @@ namespace rcx
         if (model.name.empty())
             return std::unexpected("a model needs a name");
         // Again, for one that wasn't made with add_layer and the others.
-        Model checked{.name = model.name, .layers = {}, .vias = {}, .corners = {}};
+        Model checked{.name = model.name, .layers = {}, .vias = {}, .corners = {}, .notes = std::move(model.notes)};
         for (ModelLayer &layer : model.layers)
             if (const auto added = add_layer(checked, std::move(layer)); !added)
                 return added;
@@ -223,7 +223,17 @@ namespace rcx
     {
         // {} writes the shortest number that reads back as the same double.
         // The units are those the values are kept in, so that none is scaled.
-        std::string text = std::format("rcx_model {} {{\n    rcx_units -length um -resistance ohm -capacitance fF\n", word(model.name));
+        std::string text;
+        for (std::string note : model.notes)
+        {
+            // Names from files are in these. A comment ends with its line, which a
+            // carriage return ends too, but not after a backslash.
+            std::ranges::replace_if(note, [](unsigned char each) { return each < ' '; }, ' ');
+            text += "# " + note + (note.ends_with('\\') ? " \n" : "\n");
+        }
+        if (!text.empty())
+            text += "\n";
+        text += std::format("rcx_model {} {{\n    rcx_units -length um -resistance ohm -capacitance fF\n", word(model.name));
         const auto add_rows = [&](const auto &owner, const std::string &indent) {
             for (const ModelLayer &layer : owner.layers)
             {

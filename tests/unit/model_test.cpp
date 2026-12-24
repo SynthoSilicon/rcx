@@ -194,6 +194,11 @@ TEST(Model, OnlyAWholeOneIsKept)
     expect_error(set_model(chip.ctx, make_model("")), "a model needs a name");
     // The one before is still there.
     EXPECT_EQ(ok(get_model(chip.ctx, "m")), make_model());
+    // With where it's from.
+    other = make_model();
+    other.notes = {"from a file"};
+    ok(set_model(chip.ctx, other));
+    EXPECT_EQ(ok(get_model(chip.ctx, "m")), other);
     expect_error(get_model(chip.ctx, "x"), "there is no model x: there is m");
     expect_error(get_model(chip.fresh, "x"), "there is no model x: source a model file first");
 }
@@ -538,6 +543,16 @@ TEST(Model, WritesWhatMakesItAgain)
     }
 }
 )");
+}
+
+TEST(Model, StartsWithWhereItIsFrom)
+{
+    Model model{.name = "m", .layers = {}, .vias = {}, .corners = {}, .notes = {"From a file", "", "exit\nexit\rexit\x1a", "a\\"}};
+    const std::string text = to_tcl(model);
+    // Each stays a comment, whatever is in it.
+    EXPECT_TRUE(text.starts_with("# From a file\n# \n# exit exit exit \n# a\\ \n\nrcx_model m {\n")) << text;
+    model.notes.clear();
+    EXPECT_TRUE(to_tcl(model).starts_with("rcx_model m {\n"));
 }
 
 TEST(Model, WritesATableThatMakesItAgain)

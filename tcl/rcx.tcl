@@ -333,6 +333,7 @@ proc rcx_write_model {args} {
     if {[catch {
         set file [open $path w]
         try {
+            puts $file "# RC model [regsub -all {[[:cntrl:]]} $name " "], written by rcx on [clock format [clock seconds] -format {%Y-%m-%d at %H:%M}]"
             puts -nonewline $file [rcx_last_result_cmd]
         } finally {
             close $file
@@ -382,5 +383,38 @@ register_command_help rcx_write_test_layout \
         {-min_layer {type str required 0 description {The lowest routing layer whose wires to measure (default: the lowest there is). Vias are measured from the lowest there is}}}
         {-max_layer {type str required 0 description {The highest routing layer whose wires to measure (default: the third from the top, as the top two are taken to be for power, or the top one of four or fewer)}}}
         {-rules {type str required 0 description {Non-default rules, by name, from the LEF or made with create_non_default_rule: wires of their widths and spacings are measured too (default: none)}}}
+        {-help {type flag required 0 description {Show this usage message and return immediately}}}
+    }
+
+proc rcx_read_test_layout {args} {
+    rcx::_help rcx_read_test_layout $args
+    if {[llength $args] < 2 || [llength $args] % 2 || [string match -* [lindex $args 0]] || [string match -* [lindex $args 1]]} {
+        error "rcx_read_test_layout: takes a model's name and a test layout's list, then options with their values"
+    }
+    set options [lassign $args name list]
+    set options [rcx::_options rcx_read_test_layout $options {-spef {} -limit 2}]
+    dict with options {}
+    if {![rcx::_is_number ${-limit}] || !(${-limit} >= 0)} {
+        error "rcx_read_test_layout: -limit takes a percentage of 0 or more, got \"${-limit}\""
+    }
+    if {[catch {llength ${-spef}} count] || $count == 0 || ($count > 1 && $count % 2)} {
+        error "rcx_read_test_layout: needs -spef, with one file, or a list of corners and their files: {typ typ.spef cworst cworst.spef}"
+    }
+    set files [expr {$count == 1 ? [list "" [lindex ${-spef} 0]] : ${-spef}}]
+    set lines {}
+    foreach {corner file} $files {
+        lappend lines [rcx::_name rc_corner $corner] $file
+    }
+    rcx::_finish rcx_read_test_layout [rcx_read_test_layout_cmd $name $list [join $lines "\n"] [expr {${-limit} / 100.0}]]
+    return $name
+}
+register_command_help rcx_read_test_layout \
+    "rcx_read_test_layout \[-help\] <model> <list> -spef <files> \[-limit percent\] - Makes a model from an extracted test layout" \
+    "Makes a model of a process from what an extractor found in a layout that rcx_write_test_layout wrote: a table of each layer's capacitance, its resistance, and the R and C of the vias between them, at each corner. Prints how far the model is from the wires that check what its tables leave out. Needs no technology and doesn't change the database. The model is as one made with rcx_model: rcx_write_model writes it as a file, which starts with the SPEF files it's from. Returns its name. Docs: TEST_LAYOUTS.md." \
+    {
+        {<model> {type str required 1 description {The model's name. It takes the place of one of that name}}}
+        {<list> {type file required 1 description {The test layout's list, name.tiles}}}
+        {-spef {type str required 1 description {The extracted layout: one SPEF file, or a corner and a file for each corner, as {typ typ.spef cworst cworst.spef}}}}
+        {-limit {type double required 0 description {Mark the checks that are further off than this, in percent (default 2)}}}
         {-help {type flag required 0 description {Show this usage message and return immediately}}}
     }

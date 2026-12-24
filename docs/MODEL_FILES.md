@@ -30,6 +30,9 @@ rcx_estimate -rc_corner cworst -model n45    ;# uses the model's corner cworst
 rcx_report_layers -model n45 -model_corner typ
 ```
 
+[A test layout](TEST_LAYOUTS.md) gives a whole model, from an extractor's SPEF.
+`rcx_write_model` writes any model as such a file.
+
 ## The commands
 
 - **`rcx_units`** comes first, once. All three units have to be given: `um` or

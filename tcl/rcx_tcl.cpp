@@ -2,11 +2,12 @@
 // that make a context for the console's session and call the core.
 
 #include "rcx/estimate.hpp"
-#include "rcx/test_layout.hpp"
+#include "rcx/read_test_layout.hpp"
 
 #include <le/extension_tcl.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <expected>
 #include <format>
@@ -127,6 +128,50 @@ namespace
         note(report.kept, "net(s) keep the RC another source gave them (-replace replaces it)");
         note(report.shapeless_pins, "pin(s) have no shape in their cell's LEF: put at the middle of the cell");
         note(report.unplaced_ports, "top port(s) have no place in the layout: put on another pin of their net");
+        return text;
+    }
+
+    // What the model is made of, and a table of how far off its checks are: a
+    // line for each check and a column for each layer, with the worst corner's.
+    std::string describe(const rcx::TestLayoutModel &made, double limit)
+    {
+        const auto count = [](std::size_t number, const char *what) { return std::format("{} {}{}", number, what, number == 1 ? "" : "s"); };
+        std::string text = std::format("rcx: model {}: {} and {} at {}, from {} and {}\n", made.model.name, count(made.model.layers.size(), "layer"),
+                                       count(made.model.vias.size(), "cut layer"), count(std::max<std::size_t>(made.model.corners.size(), 1), "corner"),
+                                       count(made.wires - made.unused_wires, "wire"), count(made.chains, "via chain"));
+        if (made.unused_wires > 0)
+            text += std::format("rcx: {} of rules' widths left out: a model has each layer's own width only\n", count(made.unused_wires, "wire"));
+        std::vector<std::string> checks;
+        std::map<std::pair<std::string, std::string>, const rcx::CheckError *> worst; // by check and layer
+        for (const rcx::CheckError &error : made.errors)
+        {
+            if (!std::ranges::contains(checks, error.check))
+                checks.push_back(error.check);
+            const rcx::CheckError *&at = worst[{error.check, error.layer}];
+            if (!at || std::abs(error.error) > std::abs(at->error))
+                at = &error;
+        }
+        text += std::format("How far the model is from what was extracted, in %{}:\n{:<20}", made.model.corners.size() > 1 ? ", at the worst corner" : "", "");
+        const auto width = [](const rcx::ModelLayer &layer) { return std::max<std::size_t>(layer.name.size(), 7) + 2; };
+        for (const rcx::ModelLayer &layer : made.model.layers)
+            text += std::format("{:>{}} ", layer.name, width(layer));
+        text += "\n";
+        std::size_t beyond = 0;
+        for (const std::string &check : checks)
+        {
+            text += std::format("{:<20}", check);
+            for (const rcx::ModelLayer &layer : made.model.layers)
+            {
+                const auto at = worst.find({check, layer.name});
+                const bool far = at != worst.end() && std::abs(at->second->error) > limit;
+                beyond += far;
+                // + 0.0, as -0.0 is no error either.
+                text += std::format("{:>{}}", at == worst.end() ? "- " : std::format("{:+.1f}{}", std::round(1000.0 * at->second->error) / 10.0 + 0.0, far ? "*" : " "), width(layer) + 1);
+            }
+            text += "\n";
+        }
+        if (beyond > 0)
+            text += std::format("* {} more than {:g}% off: TEST_LAYOUTS.md says what each one checks\n", beyond == 1 ? "is" : "are", 100.0 * limit);
         return text;
     }
 }
@@ -353,6 +398,23 @@ int rcx_write_test_layout_cmd(const char *name, const char *directory, const cha
     buffers.messages = std::format("rcx: test layout {}: {} wires to measure on layers {} to {}, {} via chains, {} nets, {:.0f} x {:.0f} um\n", name,
                                    layout->wires().size(), layout->wires().front().layer, layout->wires().back().layer, layout->chains().size(),
                                    layout->net_count(), layout->width_um(), layout->height_um());
+    return 0;
+}
+
+int rcx_read_test_layout_cmd(const char *name, const char *list, const char *files, double limit)
+{
+    le::ext::ExtensionContext ctx = context();
+    // A corner's name and its file, on lines of their own.
+    std::vector<rcx::Extraction> extractions;
+    std::istringstream lines(files);
+    for (rcx::Extraction each; std::getline(lines, each.corner) && std::getline(lines, each.spef_path);)
+        extractions.push_back(each);
+    const auto made = rcx::read_test_layout(name, list, extractions);
+    if (!made)
+        return fail(ctx, made.error());
+    if (const auto kept = rcx::set_model(ctx, made->model); !kept)
+        return fail(ctx, "the model can't be used: " + kept.error());
+    ctx.data<Buffers>().messages = describe(*made, limit);
     return 0;
 }
 

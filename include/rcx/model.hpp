@@ -65,6 +65,9 @@ namespace rcx
         std::vector<ModelVia> vias;
         /// @brief None: one with no name and scales of 1.
         std::vector<ModelCorner> corners;
+        /// @brief Where its values come from, for the start of its file: a line
+        /// each.
+        std::vector<std::string> notes = {};
 
         friend bool operator==(const Model &, const Model &) = default;
     };
