@@ -4,6 +4,7 @@ le_add_extension(rcx
     # (#include "rcx/estimate.hpp").
     CORE_SOURCES
         src/estimate.cpp
+        src/model.cpp
         src/network.cpp
         src/placed_pins.cpp
         src/steiner.cpp
@@ -12,6 +13,7 @@ le_add_extension(rcx
     LINK          le::tbb
     TESTS
         tests/unit/estimate_test.cpp
+        tests/unit/model_test.cpp
         tests/unit/network_test.cpp
         tests/unit/placed_pins_test.cpp
         tests/unit/steiner_test.cpp

@@ -65,7 +65,8 @@ namespace rcx
 
         // One estimate and what it needs to be brought up to date. Everything
         // saved here comes from the database at change log sequence `sequence`:
-        //  - `wires` from the Technology, its Layers and Vias, and `options`;
+        //  - `wires` from the Technology, its Layers and Vias, `options`, and
+        //    the model it names;
         //  - `pins` from the Placements, the cells' and blocks' Abstracts and
         //    Layouts, the physical ports, and the netlist's leaves;
         //  - `networks` from the corner's NetParasitics.
@@ -226,8 +227,14 @@ namespace rcx
             data.res_a = network.res_a;
             data.res_b = network.res_b;
             data.res_ohms = network.ohms;
-            data.cap_node = network.cap_nodes;
-            data.cap_farads = network.farads;
+            data.cap_node = network.ground_nodes;
+            data.cap_farads = network.ground_farads;
+            // To wires that aren't routed yet, so it names no other net: a
+            // timer can still treat it as coupling.
+            data.cc_node = network.coupling_nodes;
+            data.cc_farads = network.coupling_farads;
+            data.cc_other.resize(network.coupling_nodes.size());
+            data.cc_other_node = std::vector<std::uint32_t>(network.coupling_nodes.size(), 0);
             assert(!le::edit::check_net_parasitics(root, data));
             return wanted;
         }
@@ -248,14 +255,15 @@ namespace rcx
         class Planner
         {
         public:
-            Planner(const le::ext::ReadView &view, Estimate &estimate, const std::shared_ptr<const Flat> &flat, le::TechnologyId technology)
-                : view_(view), root_(view.root()), estimate_(estimate), connectivity_(flat), flat_(*flat), technology_(technology)
+            Planner(const le::ext::ReadView &view, Estimate &estimate, const std::shared_ptr<const Flat> &flat, le::TechnologyId technology,
+                    const std::optional<Model> &model)
+                : view_(view), root_(view.root()), estimate_(estimate), connectivity_(flat), flat_(*flat), technology_(technology), model_(model)
             {
             }
 
             std::expected<Plan, std::string> plan()
             {
-                std::expected<Wires, std::string> wires = read_wires(root_, technology_, estimate_.options);
+                std::expected<Wires, std::string> wires = read_wires(root_, technology_, estimate_.options, model_);
                 if (!wires)
                     return std::unexpected(wires.error());
                 Changes changes = find_changes(*wires);
@@ -482,6 +490,8 @@ namespace rcx
                 });
 
                 Report &report = plan_.report;
+                report.model = estimate_.options.model;
+                report.model_corner = estimate_.options.model_corner;
                 report.nets = nets.size();
                 report.deleted = plan_.remove.size();
                 std::int64_t length = 0;
@@ -535,6 +545,7 @@ namespace rcx
             const std::shared_ptr<const Flat> &connectivity_;
             const Flat &flat_;
             le::TechnologyId technology_;
+            const std::optional<Model> &model_;
             Plan plan_;
         };
 
@@ -632,10 +643,33 @@ namespace rcx
             return root.change_log().covers(estimate.seen) || (design->name == estimate.design_name && corner->name == estimate.corner_name);
         }
 
+        // The model that options name, if they do.
+        std::expected<std::optional<Model>, std::string> model_of(le::ext::ExtensionContext &ctx, const Options &options)
+        {
+            if (options.model.empty())
+            {
+                if (!options.model_corner.empty())
+                    return std::unexpected("a model's corner needs a model");
+                return std::nullopt;
+            }
+            return get_model(ctx, options.model);
+        }
+
         // Plans with the session locked for reading, so that the GUI keeps
         // drawing, then writes; again if something was edited in between.
         std::expected<Report, std::string> run(le::ext::ExtensionContext &ctx, Estimate &estimate)
         {
+            const auto model = model_of(ctx, estimate.options);
+            if (!model)
+                return std::unexpected(model.error());
+            // A model that had no corners may have been made again with one.
+            if (*model)
+            {
+                const auto chosen = choose_corner(**model, estimate.options, {});
+                if (!chosen)
+                    return std::unexpected(chosen.error());
+                estimate.options.model_corner = *chosen;
+            }
             while (true)
             {
                 std::optional<Plan> plan;
@@ -644,7 +678,7 @@ namespace rcx
                     const auto flat = view.connectivity(estimate.design);
                     if (!flat)
                         return std::unexpected(flat.error());
-                    std::expected<Plan, std::string> made = Planner(view, estimate, *flat, technology_of(view)).plan();
+                    std::expected<Plan, std::string> made = Planner(view, estimate, *flat, technology_of(view), *model).plan();
                     if (!made)
                         return std::unexpected(made.error());
                     plan = std::move(*made);
@@ -673,6 +707,9 @@ namespace rcx
         return ctx.with_data<State>([&](State &state) -> std::expected<Report, std::string> {
             Estimate estimate{.options = options, .design = design, .corner = {}, .design_name = {}, .corner_name = {}, .saved = std::nullopt};
             std::string corner = options.corner;
+            const auto model = model_of(ctx, options);
+            if (!model)
+                return std::unexpected(model.error());
             {
                 const le::ext::ReadView view = ctx.read();
                 const le::Root &root = view.root();
@@ -694,8 +731,17 @@ namespace rcx
                     corner = corners.empty() ? "rcx" : root.get_rc_corner(corners.front())->name;
                 }
                 estimate.corner = root.get_rc_corner_by_name(corner);
+                // Which of the model's corners stays the same if the RcCorner
+                // is renamed.
+                if (*model)
+                {
+                    const auto chosen = choose_corner(**model, options, corner);
+                    if (!chosen)
+                        return std::unexpected(chosen.error());
+                    estimate.options.model_corner = *chosen;
+                }
                 // So that an error leaves no corner behind.
-                if (const auto read = read_wires(root, technology_of(view), options); !read)
+                if (const auto read = read_wires(root, technology_of(view), estimate.options, *model); !read)
                     return std::unexpected(read.error());
             }
 
@@ -759,8 +805,19 @@ namespace rcx
 
     std::expected<Wires, std::string> wires(le::ext::ExtensionContext &ctx, const Options &options)
     {
+        const auto model = model_of(ctx, options);
+        if (!model)
+            return std::unexpected(model.error());
+        Options chosen = options;
+        if (*model)
+        {
+            const auto corner = choose_corner(**model, options, options.corner);
+            if (!corner)
+                return std::unexpected(corner.error());
+            chosen.model_corner = *corner;
+        }
         const le::ext::ReadView view = ctx.read();
-        return read_wires(view.root(), technology_of(view), options);
+        return read_wires(view.root(), technology_of(view), chosen, *model);
     }
 }
 

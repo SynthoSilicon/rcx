@@ -26,8 +26,9 @@ TEST(Wires, PerMicronFromTheLefValues)
     ASSERT_EQ(wires.layers.size(), 8u);
     EXPECT_DOUBLE_EQ(wires.layers[1].ohms, 2.0);
     EXPECT_DOUBLE_EQ(wires.layers[4].ohms, 1.0);
-    EXPECT_NEAR(wires.layers[1].farads, 0.11e-15, 1e-24); // 1e-4 pF/um2 x 0.1 um + 2 x 5e-5 pF/um
-    EXPECT_NEAR(wires.layers[6].farads, 0.11e-15, 1e-24); // 1e-4 pF/um2 x 0.2 um + 2 x 4.5e-5 pF/um
+    EXPECT_NEAR(wires.layers[1].ground_farads, 0.11e-15, 1e-24); // 1e-4 pF/um2 x 0.1 um + 2 x 5e-5 pF/um
+    EXPECT_NEAR(wires.layers[6].ground_farads, 0.11e-15, 1e-24); // 1e-4 pF/um2 x 0.2 um + 2 x 4.5e-5 pF/um
+    EXPECT_EQ(wires.layers[6].coupling_farads, 0.0);
     EXPECT_EQ(wires.via_ohms, std::vector<double>(7, 5.0));
 }
 
@@ -35,7 +36,7 @@ TEST(Wires, CapMultiplierScalesBothParts)
 {
     Chip chip;
     ok(chip.session.write("edit").update_layer(chip.layers["M2"], {.cap_multiplier = 2.0}));
-    EXPECT_NEAR(ok(read(chip)).layers[1].farads, 0.22e-15, 1e-24);
+    EXPECT_NEAR(ok(read(chip)).layers[1].ground_farads, 0.22e-15, 1e-24);
 }
 
 TEST(Wires, DefaultLayersLeaveOutTheFirstAndTheTopTwo)
@@ -77,7 +78,7 @@ TEST(Wires, SaysWhichLayerLacksWhat)
     ok(chip.session.write("edit").update_layer(chip.layers["M3"], {.clear_resistance = true}));
     expect_error(chip, "layer M3 has no RESISTANCE");
     ok(chip.session.write("edit").update_layer(chip.layers["M3"], {.resistance = 0.2, .clear_capacitance = true}));
-    EXPECT_NEAR(ok(read(chip)).layers[2].farads, 0.1e-15, 1e-24); // the edges alone
+    EXPECT_NEAR(ok(read(chip)).layers[2].ground_farads, 0.1e-15, 1e-24); // the edges alone
     ok(chip.session.write("edit").update_layer(chip.layers["M3"], {.clear_edge_cap = true}));
     expect_error(chip, "layer M3 has no CAPACITANCE");
     ok(chip.session.write("edit").update_layer(chip.layers["M3"], {.capacitance = 1e-4, .clear_width = true}));

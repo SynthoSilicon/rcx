@@ -69,6 +69,7 @@ expect_error "lengths" "*a list of lengths*" {rcx_estimate -pair_lengths {10 far
 expect_error "infinite length" "*must be above 0 and rising*" {rcx_estimate -pair_lengths {15 inf}}
 expect_error "short segment" "*1 micron or more*" {rcx_estimate -max_segment 0.001}
 expect_error "segment" "*a length in microns*" {rcx_estimate -max_segment long}
+expect_error "segment" "*a length in microns*" {rcx_estimate -max_segment NaN}
 expect_error "layer" "*M9 isn't a routing layer*" {rcx_estimate -max_layer M9}
 expect "no corner after errors" [get_rc_corners] ""
 
@@ -105,7 +106,190 @@ rcx_estimate -rc_corner rcx -replace
 expect_near "replaced" [length n1] 11
 expect "source" [get_properties [network n1] .source] rcx
 
-foreach command {rcx_estimate rcx_update rcx_report_layers} {
+# Models.
+delete_rc_corner [get_rc_corners]
+foreach command {{rcx_units -length um -resistance ohm -capacitance fF} {rcx_layer M1 -width 1 -resistance 1 -ground_capacitance 1 -coupling_capacitance 0} {rcx_via V1 -resistance 1} {rcx_corner c} {rcx_corner c {}}} {
+    expect_error "$command outside a block" "*[lindex $command 0]*: only works in an rcx_model block" $command
+}
+expect_error "no block" "rcx_model: takes a name and a block*" {rcx_model m}
+expect_error "no name" "*a model needs a name" {rcx_model {} {}}
+expect_error "an empty block" "rcx_model m: it has fewer than two layers" {rcx_model m {}}
+
+# Any Tcl works in the block, which runs where rcx_model is called.
+proc make_model {name ohms {also {}}} {
+    rcx_model $name {
+        rcx_units -length nm -resistance kohm -capacitance aF
+        # Twice the LEF's capacitance: 220 aF a micron, 70 of them coupling.
+        for {set i 1} {$i <= 4} {incr i} {
+            rcx_layer M$i -width 100 -resistance [expr {$ohms * 1e-6}] -ground_capacitance 0.15 -coupling_capacitance 0.07
+        }
+        foreach cut {V1 V2 V3} {
+            rcx_via layer:$cut -resistance 0.004 -capacitance 50
+        }
+        rcx_corner slow -resistance_scale 1.5
+        rcx_corner fast -capacitance_scale 0.5
+        eval $also
+    }
+}
+expect "a model" [make_model m 3] m
+expect_error "which corner" "*model m has several corners: name one of slow, fast" {rcx_estimate -model m}
+expect_error "unknown model" "*there is no model x: there is m" {rcx_estimate -model x}
+expect_error "corner alone" "*a model's corner needs a model" {rcx_report_layers -model_corner slow}
+expect "no corner after errors" [get_rc_corners] ""
+rcx_report_layers -model m -model_corner slow
+rcx_report_layers -model m -model_corner rc_corner:slow
+expect "a corner by its name" [rcx_estimate -rc_corner fast -model m] rc_corner:fast
+expect "another corner" [rcx_estimate -rc_corner late -model m -model_corner slow] rc_corner:late
+proc total {property net corner} {
+    return [expr [join [concat 0 [get_properties [network $net $corner] $property]] +]]
+}
+# n1 is 11 um on M3: two vias and a wire, and two vias down again.
+expect_near "R at fast" [total .res_ohms n1 fast] [expr {4 * 4 + 11 * 3}]
+expect_near "R at slow" [total .res_ohms n1 late] [expr {1.5 * (4 * 4 + 11 * 3)}]
+expect_near "C at fast" [total .cap_farads n1 fast] [expr {0.5e-3 * (4 * 0.05 + 11 * 0.15)}]
+expect_near "C at slow" [total .cap_farads n1 late] [expr {1e-3 * (4 * 0.05 + 11 * 0.15)}]
+expect_near "coupling at fast" [total .cc_farads n1 fast] [expr {0.5e-3 * 11 * 0.07}]
+expect_near "coupling at slow" [total .cc_farads n1 late] [expr {1e-3 * 11 * 0.07}]
+
+# Written and read again it's the same model, so nothing changes.
+set scratch [file tempfile path]
+close $scratch
+rcx_write_model m $path
+source $path
+expect "the same model" [rcx_update] 0
+expect_error "a model that isn't there" "*there is no model x: there is m" {rcx_write_model x $path}
+expect_error "a folder that isn't there" "rcx_write_model: *no such file*" {rcx_write_model m $path.d/m.tcl}
+
+# A model made again takes the old one's place, unless anything is wrong.
+make_model m 6
+expect "both corners' nets" [rcx_update] 8
+expect_near "R at fast" [total .res_ohms n1 fast] [expr {4 * 4 + 11 * 6}]
+expect_error "an error in the block" "rcx_model m: rcx_test.tcl line *: rcx_corner slow: the model has corner slow already" {make_model m 9 {rcx_corner slow}}
+expect_error "another error" "rcx_model m: *: made up" {make_model m 9 {error "made up"}}
+expect_error "a return" "rcx_model m: a return, break or continue ended the block early" {make_model m 9 return}
+expect_error "a break" "rcx_model m: a return, break or continue*" {make_model m 9 break}
+expect_error "a wrong value" "rcx_model m: rcx_test.tcl line *: rcx_layer M1: its resistance must be a number above 0, not -1" {make_model m -1}
+expect_error "a model in a model" "rcx_model m: *: rcx_model n: is inside the block of model m" {make_model m 9 {rcx_model n {}}}
+expect "nothing changed" [rcx_update] 0
+make_model m 6 {catch {rcx_model n {}}}
+expect "a caught error" [rcx_update] 0
+
+# Each thing a command can get wrong, and the line it's on.
+foreach {pattern command} {
+    "rcx_units: -length is um or nm, not mm" {rcx_units -length mm -resistance ohm -capacitance fF}
+    "rcx_units: -resistance is ohm or kohm, not Ohm" {rcx_units -length um -resistance Ohm -capacitance fF}
+    "rcx_units: -capacitance is F, pF, fF or aF, not ff" {rcx_units -length um -resistance ohm -capacitance ff}
+    "rcx_units: needs -capacitance" {rcx_units -length um -resistance ohm}
+    "rcx_layer M1: comes after rcx_units*" {rcx_layer M1 -width 1 -resistance 1 -ground_capacitance 1 -coupling_capacitance 0}
+} {
+    expect_error $command "rcx_model n: line 1 of the block: $pattern" [list rcx_model n $command]
+}
+foreach {pattern command} {
+    "rcx_units: the units are given already" {rcx_units -length um -resistance ohm -capacitance fF}
+    "rcx_layer: needs the layer's name first" {rcx_layer -width 1}
+    "rcx_layer M1: needs -ground_capacitance" {rcx_layer M1 -width 1 -resistance 1 -coupling_capacitance 1}
+    "rcx_layer M1: needs -coupling_capacitance" {rcx_layer M1 -width 1 -resistance 1 -ground_capacitance 1}
+    "rcx_layer M1: -width takes a number, got \"wide\"" {rcx_layer M1 -width wide -resistance 1 -ground_capacitance 1 -coupling_capacitance 0}
+    "rcx_layer M1: -resistance takes a number, got \"NaN\"" {rcx_layer M1 -width 1 -resistance NaN -ground_capacitance 1 -coupling_capacitance 0}
+    "rcx_layer M1: unknown option -height" {rcx_layer M1 -height 1}
+    "rcx_layer M1: unknown option -capacitance" {rcx_layer M1 -width 1 -resistance 1 -capacitance 1}
+    "rcx_layer M1: its capacitance is 1000 fF per micron in all*check the unit" {rcx_layer M1 -width 1 -resistance 1 -ground_capacitance 400 -coupling_capacitance 600}
+    "rcx_layer M1: its width must be a number above 0, not inf" {rcx_layer M1 -width Inf -resistance 1 -ground_capacitance 1 -coupling_capacitance 0}
+    "rcx_via V1: needs -resistance" {rcx_via V1}
+    "rcx_via V1: its capacitance must be a number of 0 or more, not -1" {rcx_via V1 -resistance 1 -capacitance -1}
+    "rcx_corner c: its resistance scale must be a number above 0, not 0" {rcx_corner c -resistance_scale 0}
+    "rcx_corner c: its resistance scale must be a number above 0, not 0" {rcx_corner c -resistance_scale 0 {}}
+    "rcx_corner c: -resistance_scale needs a value" {rcx_corner c -resistance_scale}
+    "rcx_corner: needs the corner's name first" {rcx_corner -resistance_scale 2 {}}
+    "rcx_corner c: line 1 of the block: rcx_via V1: the model has no via V1: give it before the corner" {rcx_corner c {rcx_via V1 -resistance 2}}
+} {
+    expect_error $command "rcx_model n: line 3 of the block: $pattern" [list rcx_model n "
+        rcx_units -length um -resistance ohm -capacitance fF
+        $command"]
+}
+expect_error "no such model" "*there is no model n: there is m" {rcx_write_model n $path}
+
+# A corner's own values: some of them, or all.
+proc make_corner {also} {
+    rcx_model own {
+        rcx_units -length um -resistance ohm -capacitance fF
+        foreach layer {M1 M2 M3 M4} {
+            rcx_layer $layer -width 0.1 -resistance 2 -ground_capacitance 0.2 -coupling_capacitance 0.1
+        }
+        foreach cut {V1 V2 V3} { rcx_via $cut -resistance 4 -capacitance 0.05 }
+        rcx_corner typ {}
+        rcx_corner c -resistance_scale 2 -capacitance_scale 1.5 $also
+        rcx_corner last -resistance_scale 3
+    }
+}
+delete_rc_corner [get_rc_corners]
+proc check_corner {what block ohms ground coupling} {
+    make_corner $block
+    rcx_estimate -rc_corner c -model own
+    expect_near "$what: R" [total .res_ohms n1 c] $ohms
+    expect_near "$what: ground C" [total .cap_farads n1 c] [expr {1e-3 * $ground}]
+    expect_near "$what: coupling C" [total .cc_farads n1 c] [expr {1e-3 * $coupling}]
+}
+check_corner "no own values" {} [expr {2 * (4 * 4 + 11 * 2)}] [expr {1.5 * (4 * 0.05 + 11 * 0.2)}] [expr {1.5 * 11 * 0.1}]
+check_corner "all of a layer's" {rcx_layer M3 -width 0.1 -resistance 5 -ground_capacitance 0.3 -coupling_capacitance 0} \
+    [expr {2 * 4 * 4 + 11 * 5}] [expr {1.5 * 4 * 0.05 + 11 * 0.3}] 0
+check_corner "a layer's R" {rcx_layer layer:M3 -resistance 5} [expr {2 * 4 * 4 + 11 * 5}] [expr {1.5 * (4 * 0.05 + 11 * 0.2)}] [expr {1.5 * 11 * 0.1}]
+check_corner "a layer's coupling" {rcx_layer M3 -coupling_capacitance 0.4} [expr {2 * (4 * 4 + 11 * 2)}] [expr {1.5 * (4 * 0.05 + 11 * 0.2)}] [expr {11 * 0.4}]
+check_corner "a via's R" {rcx_via V2 -resistance 5} [expr {2 * (2 * 4 + 11 * 2) + 2 * 5}] [expr {1.5 * (4 * 0.05 + 11 * 0.2)}] [expr {1.5 * 11 * 0.1}]
+check_corner "a via's C" {rcx_via V2 -capacitance 0} [expr {2 * (4 * 4 + 11 * 2)}] [expr {1.5 * (2 * 0.05 + 11 * 0.2)}] [expr {1.5 * 11 * 0.1}]
+rcx_report_layers -model own -model_corner c
+rcx_write_model own $path
+source $path
+expect "the same model" [rcx_update] 0
+foreach {pattern block} {
+    "rcx_layer M3: -resistance takes a number, got \"x\"" {rcx_layer M3 -resistance x}
+    "rcx_layer M3: needs -resistance" {rcx_layer M3 -resistance {}}
+    "rcx_layer M3: its width is 0.2 um, and 0.1 um in the model" {rcx_layer M3 -width 0.2 -resistance 5}
+    "rcx_layer M9: the model has no layer M9: give it before the corner" {rcx_layer M9 -resistance 5}
+    "rcx_layer M3: corner c has layer M3 already" {rcx_layer M3 -resistance 5; rcx_layer M3 -resistance 6}
+    "rcx_corner d: is inside the block of corner c" {rcx_corner d}
+    "rcx_units: the units are given already" {rcx_units -length um -resistance ohm -capacitance fF}
+    "rcx_model x: is inside the block of model own" {rcx_model x {}}
+} {
+    expect_error $block "rcx_model own: rcx_test.tcl line *: rcx_corner c: line 1 of the block: $pattern" {make_corner $block}
+}
+expect_error "a break" "rcx_model own: *: rcx_corner c: a return, break or continue ended the block early" {make_corner break}
+expect "nothing changed" [rcx_update] 0
+# A corner is made whole or not at all, and so may be tried again.
+check_corner "a caught error in a corner" {catch {rcx_corner d}} [expr {2 * (4 * 4 + 11 * 2)}] [expr {1.5 * (4 * 0.05 + 11 * 0.2)}] [expr {1.5 * 11 * 0.1}]
+rcx_model again {
+    rcx_units -length um -resistance ohm -capacitance fF
+    foreach layer {M1 M2 M3 M4} {
+        rcx_layer $layer -width 0.1 -resistance 2 -ground_capacitance 0.2 -coupling_capacitance 0.1
+    }
+    foreach cut {V1 V2 V3} { rcx_via $cut -resistance 4 }
+    catch {rcx_corner d {rcx_layer M3 -resistance 5; error x}}
+    rcx_corner d -resistance_scale 3
+}
+rcx_estimate -rc_corner c -model again
+expect_near "R of the second try" [total .res_ohms n1 c] [expr {3 * (4 * 4 + 11 * 2)}]
+
+# Where an error is. Tcl has no file line for what is in a block inside another.
+foreach {where text} {
+    "FILE line 5: rcx_via V1: needs" "# A comment\nrcx_model n {\n    rcx_units -length um -resistance ohm -capacitance fF\n\n    rcx_via V1\n}"
+    "FILE line 7: rcx_via V1: needs" "rcx_model \\\n  n \\\n  {\n    rcx_units -length um \\\n       -resistance ohm \\\n       -capacitance fF\n    rcx_via V1\n}"
+    "line 3 of the block: rcx_units: needs" "set text {\n\n    rcx_units}\nrcx_model n \$text"
+    "FILE line 1: rcx_via V1: needs" "rcx_model n {rcx_units -length um -resistance ohm -capacitance fF; rcx_via V1}"
+    "FILE line 6: rcx_corner c: line 3 of the block: rcx_via V1: the model has no" "rcx_model n {\n    rcx_units -length um \\\n       -resistance ohm -capacitance fF\n    rcx_via V2 -resistance 1\n\n    rcx_corner c {\n        rcx_via V2 -resistance 2\n        rcx_via V1\n    }\n}"
+} {
+    set file [open $path w]
+    puts $file $text
+    close $file
+    expect_error $text "rcx_model n: [string map [list FILE [file tail $path]] $where] *" {source $path}
+}
+# Called by something that isn't a script.
+after 0 [list rcx_model n "\nrcx_via V1"]
+proc bgerror {message} { set ::background $message }
+vwait background
+expect "from the event loop" $background "rcx_model n: line 2 of the block: rcx_via V1: needs -resistance"
+file delete $path
+
+foreach command {rcx_estimate rcx_update rcx_report_layers rcx_model rcx_units rcx_layer rcx_via rcx_corner rcx_write_model} {
     if {![string match "$command *" [$command -help]]} {
         error "$command -help: [$command -help]"
     }

@@ -6,7 +6,7 @@ RC estimates for [Layout Engine](https://github.com/SynthoSilicon/layout_engine)
 from where a design's cells are placed, before it is routed. For every signal
 net it makes a short wire tree over the net's pins, puts each branch on a pair
 of routing layers, and works out resistances and capacitances from the LEF's
-layer and via values. The results are Layout Engine's `net_parasitics`
+layer and via values, or from a model of the process. The results are Layout Engine's `net_parasitics`
 objects, which a timer such as `sta` reads as it reads SPEF.
 
 ```tcl
@@ -23,6 +23,8 @@ rcx_update              ;# only the nets on u42
 
 [docs/ESTIMATES.md](docs/ESTIMATES.md) says how an estimate is made, what it
 needs from the LEF, and what it leaves out.
+[docs/MODEL_FILES.md](docs/MODEL_FILES.md) says how to give a process's R, C and
+corners in a Tcl file, when the LEF has none or they are far off.
 
 ## Commands
 
@@ -31,6 +33,8 @@ needs from the LEF, and what it leaves out.
 | `rcx_estimate` | Estimates every net of the current layout |
 | `rcx_update` | Brings the estimates up to date after edits, doing only the nets that changed |
 | `rcx_report_layers` | Prints the R and C of each layer, and the branches that go on it |
+| `rcx_model` | Makes a model of a process's R and C, with `rcx_units`, `rcx_layer`, `rcx_via` and `rcx_corner` in its block |
+| `rcx_write_model` | Writes a model as a Tcl file |
 
 `help <command>` in `le_shell` lists their options.
 

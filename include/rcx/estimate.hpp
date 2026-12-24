@@ -25,6 +25,9 @@ namespace rcx
     {
         le::RcCornerId corner;
         std::string corner_name;
+        /// @brief The model that R and C came from, and its corner; both empty
+        /// for the LEF's.
+        std::string model, model_corner;
         /// @brief Every net was looked at.
         bool full = false;
         std::size_t nets = 0;

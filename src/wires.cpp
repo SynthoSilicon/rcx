@@ -8,7 +8,7 @@ namespace rcx
 {
     namespace
     {
-        constexpr double kPicofarad = 1e-12;
+        constexpr double kPicofarad = 1e-12, kFemtofarad = 1e-15;
 
         bool opposite(le::RoutingDirection a, le::RoutingDirection b)
         {
@@ -40,7 +40,59 @@ namespace rcx
             return std::uint32_t(it - layers.begin());
         }
 
-        // Checks a layer that wires go on has what an estimate needs.
+        template <class T>
+        const T *find(const std::vector<T> &all, const std::string &name)
+        {
+            const auto it = std::ranges::find(all, name, &T::name);
+            return it == all.end() ? nullptr : &*it;
+        }
+
+        // Puts a model's R and C in place of the LEF's.
+        std::expected<void, std::string> use_model(Wires &wires, const std::vector<std::vector<std::string>> &cuts, const Model &model,
+                                                   const Options &options)
+        {
+            const auto name = choose_corner(model, options, {});
+            if (!name)
+                return std::unexpected(name.error());
+            const ModelCorner *corner = find(model.corners, *name);
+            const std::uint32_t top = std::max(wires.pairs.back().horizontal, wires.pairs.back().vertical);
+            for (std::uint32_t i = 0; i < wires.layers.size(); ++i)
+            {
+                WireLayer &wire = wires.layers[i];
+                const std::optional<ModelLayer> layer = layer_at(model, corner, wire.name);
+                const bool used = std::ranges::any_of(wires.pairs, [&](const LayerPair &pair) { return pair.horizontal == i || pair.vertical == i; });
+                if (used && !layer)
+                    return std::unexpected(std::format("model {} has no layer {}, which wires go on", model.name, wire.name));
+                wire.ohms = wire.ground_farads = wire.coupling_farads = 0.0;
+                if (!layer)
+                    continue;
+                // Another process has other widths, and maybe the same names.
+                if (wire.width_um > 0.0 && std::abs(layer->width_um - wire.width_um) > 1e-3 * wire.width_um)
+                    return std::unexpected(std::format("model {} is for wires {:g} um wide on layer {}, and the LEF's are {:g} um", model.name,
+                                                       layer->width_um, wire.name, wire.width_um));
+                wire.width_um = layer->width_um;
+                wire.ohms = layer->ohms;
+                wire.ground_farads = layer->ground_femtofarads * kFemtofarad;
+                wire.coupling_farads = layer->coupling_femtofarads * kFemtofarad;
+            }
+            for (std::uint32_t i = 0; i < cuts.size(); ++i)
+            {
+                wires.via_ohms[i] = wires.via_farads[i] = 0.0;
+                for (const std::string &name : cuts[i])
+                {
+                    const std::optional<ModelVia> via = via_at(model, corner, name);
+                    if (!via && i < top)
+                        return std::unexpected(std::format("model {} has no via {}, which wires need", model.name, name));
+                    if (!via)
+                        continue;
+                    wires.via_ohms[i] += via->ohms;
+                    wires.via_farads[i] += via->femtofarads * kFemtofarad;
+                }
+            }
+            return {};
+        }
+
+        // Checks the LEF gives a layer that wires go on what an estimate needs.
         std::expected<void, std::string> check(const WireLayer &layer)
         {
             std::string missing;
@@ -51,7 +103,7 @@ namespace rcx
                 add("WIDTH", "-width");
             if (layer.ohms <= 0.0 && layer.width_um > 0.0)
                 add("RESISTANCE RPERSQ", "-resistance, in ohms per square");
-            if (layer.farads <= 0.0 && layer.width_um > 0.0)
+            if (layer.ground_farads <= 0.0 && layer.width_um > 0.0)
                 add("CAPACITANCE CPERSQDIST or EDGECAPACITANCE", "-capacitance, in pF per square micron, or -edge_cap, in pF per micron");
             if (!missing.empty())
                 return std::unexpected(std::format("layer {} has no {}: the LEF doesn't give it", layer.name, missing));
@@ -65,16 +117,37 @@ namespace rcx
         return above == pairs.begin() ? pairs.front() : *(above - 1);
     }
 
-    std::expected<Wires, std::string> read_wires(const le::Root &root, le::TechnologyId technology, const Options &options)
+    std::expected<std::string, std::string> choose_corner(const Model &model, const Options &options, const std::string &rc_corner)
+    {
+        if (!options.model_corner.empty())
+        {
+            if (!find(model.corners, options.model_corner))
+                return std::unexpected(std::format("model {} has no corner {}", model.name, options.model_corner));
+            return options.model_corner;
+        }
+        if (model.corners.size() <= 1)
+            return model.corners.empty() ? std::string{} : model.corners.front().name;
+        if (find(model.corners, rc_corner))
+            return rc_corner;
+        std::string names;
+        for (const ModelCorner &corner : model.corners)
+            names += (names.empty() ? "" : ", ") + corner.name;
+        return std::unexpected(std::format("model {} has several corners: name one of {}", model.name, names));
+    }
+
+    std::expected<Wires, std::string> read_wires(const le::Root &root, le::TechnologyId technology, const Options &options,
+                                                 const std::optional<Model> &model)
     {
         const le::TechnologyData *data = root.get_technology(technology);
         if (!data)
             return std::unexpected("there is no technology: read a technology LEF first");
         if (data->database_units_microns <= 0)
             return std::unexpected("the technology has no database units");
-        Wires wires{.dbu_per_um = data->database_units_microns, .layers = {}, .via_ohms = {}, .pairs = {}};
+        Wires wires{.dbu_per_um = data->database_units_microns, .layers = {}, .via_ohms = {}, .via_farads = {}, .pairs = {}};
 
         double cuts = 0.0; // of the cut layers since the last routing layer
+        std::vector<std::string> cut_names;
+        std::vector<std::vector<std::string>> via_cuts; // by index of via_ohms
         for (const le::LayerId id : root.get_technology_layers(technology))
         {
             const le::LayerData &layer = *root.get_layer(id);
@@ -82,12 +155,17 @@ namespace rcx
             {
                 const double ohms = layer.resistance.value_or(0.0);
                 cuts += ohms > 0.0 ? ohms : via_resistance(root, technology, layer.name);
+                cut_names.push_back(layer.name);
             }
             if (layer.type != "ROUTING")
                 continue;
             if (!wires.layers.empty())
+            {
                 wires.via_ohms.push_back(cuts);
+                via_cuts.push_back(cut_names);
+            }
             cuts = 0.0;
+            cut_names.clear();
             WireLayer wire{.id = id, .name = layer.name, .direction = layer.direction};
             wire.width_um = double(layer.width.value_or(0)) / wires.dbu_per_um;
             if (wire.width_um > 0.0)
@@ -96,11 +174,12 @@ namespace rcx
                 // Both edges. A wire's two ends are left out: they meet a via
                 // or another wire, and would make the total depend on how many
                 // segments it's split into.
-                wire.farads = layer.cap_multiplier.value_or(1.0) *
-                              (layer.capacitance.value_or(0.0) * wire.width_um + 2.0 * layer.edge_cap.value_or(0.0)) * kPicofarad;
+                wire.ground_farads = layer.cap_multiplier.value_or(1.0) *
+                                     (layer.capacitance.value_or(0.0) * wire.width_um + 2.0 * layer.edge_cap.value_or(0.0)) * kPicofarad;
             }
             wires.layers.push_back(std::move(wire));
         }
+        wires.via_farads.resize(wires.via_ohms.size());
         if (wires.layers.size() < 2)
             return std::unexpected("the technology has fewer than two routing layers");
 
@@ -145,9 +224,10 @@ namespace rcx
                 ++layer;
                 continue;
             }
-            for (const WireLayer *wire : {&lower, &upper})
-                if (const auto checked = check(*wire); !checked)
-                    return std::unexpected(checked.error());
+            if (!model)
+                for (const WireLayer *wire : {&lower, &upper})
+                    if (const auto checked = check(*wire); !checked)
+                        return std::unexpected(checked.error());
             const bool lower_first = lower.direction == le::RoutingDirection::H;
             const double from = wires.pairs.empty() ? 0.0 : options.pair_lengths_um[wires.pairs.size() - 1];
             wires.pairs.push_back({.horizontal = lower_first ? layer : layer + 1,
@@ -158,6 +238,9 @@ namespace rcx
         if (wires.pairs.empty())
             return std::unexpected(std::format("there are no two neighbouring routing layers from {} to {}, one horizontal and one vertical",
                                                wires.layers[lowest].name, wires.layers[highest].name));
+        if (model)
+            if (const auto used = use_model(wires, via_cuts, *model, options); !used)
+                return std::unexpected(used.error());
         return wires;
     }
 }
