@@ -466,7 +466,6 @@ expect_error "no model" "rcx_write_routed_nets: needs -model" {rcx_write_routed_
 expect_error "no SPEF" "rcx_write_routed_nets: no net has an extractor's R and C at RC corner own*" {rcx_write_routed_nets $folder/tiny.nets -model made}
 read_spef -rc_corner typ -scale_res 1.3 -scale_cap 0.8 $folder/tiny.spef
 expect_error "which corner" "rcx_write_routed_nets: there are several RC corners*" {rcx_write_routed_nets $folder/tiny.nets -model made}
-expect_error "no folder" "rcx_write_routed_nets: can't write $folder/none/tiny.nets" {rcx_write_routed_nets $folder/none/tiny.nets -model made -rc_corner typ}
 expect_error "no coupling" "rcx_write_routed_nets: no net has any coupling to another at RC corner typ*" {rcx_write_routed_nets $folder/tiny.nets -model made -rc_corner typ}
 set ground [expr {$ground + $coupling}]
 rcx_model made {
@@ -476,6 +475,7 @@ rcx_model made {
 }
 rcx_update
 expect_near "all to ground" [total .cap_farads n1 own] $ground
+expect_error "no folder" "rcx_write_routed_nets: can't write $folder/none/tiny.nets" {rcx_write_routed_nets $folder/none/tiny.nets -model made -rc_corner typ}
 expect "the file" [rcx_write_routed_nets $folder/tiny.nets -model made -rc_corner rc_corner:typ] $folder/tiny.nets
 file copy $folder/tiny.nets $folder/again.nets
 expect_error "no designs" "rcx_fit_route_factors: needs -designs*" {rcx_fit_route_factors made}

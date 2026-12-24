@@ -199,12 +199,16 @@ its average in %, without factors and with them:
 | 130 nm aes | fitted | 11.6 (+4.3) | 10.3 (-0.1) | 17.9 (+12.0) | 15.0 (-0.5) |
 | 130 nm riscv32i | kept out | 12.5 (-1.4) | 12.9 (-5.0) | 25.2 (+22.6) | 16.7 (+8.8) |
 | 130 nm gcd | kept out | 13.6 (-6.0) | 13.1 (-7.1) | 33.8 (+30.8) | 24.9 (+15.6) |
+| 7 nm aes | fitted | 11.0 (+4.2) | 9.9 (-1.4) | 17.5 (-13.9) | 13.2 (-0.1) |
+| 7 nm uart | kept out | 12.4 (+9.9) | 10.0 (+2.6) | 16.4 (-14.4) | 9.2 (-2.0) |
+| 7 nm gcd | kept out | 13.6 (+2.0) | 14.4 (-4.7) | 18.9 (-15.3) | 11.3 (-2.4) |
 
-At 45 nm factors take a third off the error in capacitance, on a design kept out
-as much as on those fitted to. At 130 nm, with a single design to fit to, they
-help resistance only. Short nets gain little. What is left differs from net to
-net and from design to design, which a factor for a layer can't correct. Expect
-more if the factors were fitted to another router's designs.
+At 45 nm, and for the larger 7 nm design that was kept out, factors bring the
+error in capacitance down to about 10%. At 130 nm, with a single design to fit
+to, they help resistance only. The three called gcd are small, with some 20 long
+nets each. Short nets gain little. What is left differs from net to net and from
+design to design, which a factor for a layer can't correct. Expect more if the
+factors were fitted to another router's designs.
 
 ## In C++
 
