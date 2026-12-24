@@ -71,6 +71,11 @@ namespace rcx
         /// @brief The leaves an Instance occurs as.
         std::vector<Index> leaves_of(const le::Root &root, const le::FlatConnectivity &flat, le::InstanceId instance) const;
 
+        /// @brief The top Layout and each placed block's own, with where it is.
+        std::vector<std::pair<le::LayoutId, Transform>> layouts() const;
+        /// @brief The box of the top Layout's die area, if it has one.
+        std::optional<le::Rect> die(const le::ext::ReadView &view) const;
+
     private:
         // A cell: its box and its pins, in its own coordinates.
         struct Cell

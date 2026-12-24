@@ -3,11 +3,13 @@
 // routing layers and round numbers, so results can be worked out by hand.
 
 #include "rcx/estimate.hpp"
+#include "rcx/model.hpp"
 
 #include <le/parasitics.hpp>
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <map>
 #include <string>
 #include <vector>
@@ -27,9 +29,93 @@ namespace rcx::test
             return std::move(*value);
     }
 
+    // What a micron of wire has in fF: `ground` always, and more if all the
+    // tracks beside it are in use and the layers above and below are covered.
+    struct Near
+    {
+        double ground = 0.11, beside = 0.2, over = 0.1, under = 0.05;
+    };
+    // That, in proportion to each share, on tracks two widths apart: only a
+    // wire on the next track counts, at `gap`, and not the one at 3 x `gap`.
+    inline CapacitanceTable table_of(const Near &near, double gap)
+    {
+        CapacitanceTable table;
+        for (const double at : {gap, 2.0 * gap, CapacitanceTable::kNone})
+            for (const double above : {0.0, 1.0})
+                for (const double below : {0.0, 1.0})
+                    table.rows.push_back(
+                        {.gap_um = at,
+                         .above = above,
+                         .below = below,
+                         .femtofarads = {.ground = near.ground, .beside = at == gap ? near.beside : 0.0, .over = above * near.over, .under = below * near.under}});
+        return table;
+    }
+
+    // The parts of a table's capacitance, and one of them times `by`.
+    inline constexpr std::array kParts{&Capacitance::ground, &Capacitance::beside, &Capacitance::over, &Capacitance::under};
+    inline void scale(CapacitanceTable &table, double Capacitance::*part, double by)
+    {
+        for (CapacitanceTable::Row &row : table.rows)
+            row.femtofarads.*part *= by;
+    }
+
+    // The Chip's LEF values, and as much again and more from nearby metal.
+    inline Model dense_model(const std::string &name = "dense", const Near &near = {})
+    {
+        Model model{.name = name, .layers = {}, .vias = {}, .corners = {}};
+        for (int i = 1; i <= 8; ++i)
+        {
+            const bool wide = i >= 6;
+            model.layers.push_back({.name = "M" + std::to_string(i),
+                                    .width_um = wide ? 0.2 : 0.1,
+                                    .ohms = wide ? 0.25 : i >= 4 ? 1.0 : 2.0,
+                                    .table = table_of(near, wide ? 0.2 : 0.1)});
+            if (i > 1)
+                model.vias.push_back({.name = "V" + std::to_string(i - 1), .ohms = 5.0});
+        }
+        return model;
+    }
+
+    // And tables that say what the second layers add to ground, 0.06 fF above
+    // and 0.03 below, where the next ones don't hide them.
+    inline Model far_model(const std::string &name = "dense")
+    {
+        Model model = dense_model(name);
+        for (ModelLayer &layer : model.layers)
+        {
+            CapacitanceTable table;
+            for (const CapacitanceTable::Row &near : layer.table->rows)
+                for (const double above : near.above < 1.0 ? std::vector{0.0, 1.0} : std::vector{0.0})
+                    for (const double below : near.below < 1.0 ? std::vector{0.0, 1.0} : std::vector{0.0})
+                    {
+                        CapacitanceTable::Row row = near;
+                        if (near.above < 1.0)
+                            row.above_2 = above;
+                        if (near.below < 1.0)
+                            row.below_2 = below;
+                        row.femtofarads.ground += 0.06 * above + 0.03 * below;
+                        table.rows.push_back(row);
+                    }
+            layer.table = std::move(table);
+        }
+        return model;
+    }
+
+    // The same with no tables: the LEF's values alone.
+    inline Model plain_model(const std::string &name = "plain")
+    {
+        Model model = dense_model(name);
+        for (ModelLayer &layer : model.layers)
+        {
+            layer.table.reset();
+            layer.ground_femtofarads = 0.11;
+        }
+        return model;
+    }
+
     // 1000 dbu per micron. Routing layers M1 to M8: odd ones horizontal, even
     // ones vertical. Per micron: M1 to M3 2 ohm, M4 and M5 1 ohm, M6 to M8
-    // 0.25 ohm, all 0.11 fF. Every via 5 ohm.
+    // 0.25 ohm, all 0.11 fF. Every via 5 ohm. Tracks are two widths apart.
     struct Chip
     {
         static constexpr double kFaradsPerUm = 0.11e-15;
@@ -63,6 +149,7 @@ namespace rcx::test
                                                      .type = "ROUTING",
                                                      .direction = i % 2 ? le::RoutingDirection::H : le::RoutingDirection::V,
                                                      .width = wide ? 200 : 100,
+                                                     .pitch = wide ? 400 : 200,
                                                      .resistance = wide ? 0.05 : i >= 4 ? 0.1 : 0.2,
                                                      .capacitance = 1e-4,
                                                      .edge_cap = wide ? 4.5e-5 : 5e-5}));
@@ -183,6 +270,34 @@ namespace rcx::test
         {
             const le::PlacementId id = placement(name);
             ok(session.write("edit").delete_placement(id));
+        }
+
+        // A model, in both contexts: the second one's estimates are what
+        // updates are compared with.
+        void set(const Model &model)
+        {
+            ok(set_model(ctx, model));
+            ok(set_model(fresh, model));
+        }
+
+        // The top Layout's die area, which nearby metal is measured over.
+        le::ShapeId die(const le::Rect &box)
+        {
+            le::ShapeData data{.owner = le::ShapeOwner::layout(layout)};
+            data.rects = std::vector<le::Rect>{box};
+            return ok(session.write("edit").create_shape(std::move(data)));
+        }
+
+        // Special wiring in a Layout: a rectangle on a routing layer.
+        le::ShapeId strap(le::LayoutId in, const std::string &layer, const le::Rect &box, bool special = true)
+        {
+            le::WriteView view = session.write("edit");
+            le::RouteId route = view.root().get_route_by_name(in, "VDD");
+            if (!view.root().get_route(route))
+                route = ok(view.create_route({.layout = in, .name = "VDD"}));
+            le::ShapeData data{.owner = le::ShapeOwner::route(route), .layer = layers.at(layer), .is_special = special};
+            data.rects = std::vector<le::Rect>{box};
+            return ok(view.create_shape(std::move(data)));
         }
 
         // rcx's network of a net of the top, at the only corner.

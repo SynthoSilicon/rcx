@@ -2,6 +2,8 @@
 // A process's R and C from outside the LEF, such as fitted to an extractor's
 // results. Made in Tcl with rcx_model, or here with set_model.
 
+#include "rcx/capacitance_table.hpp"
+
 #include <le/extension.hpp>
 
 #include <expected>
@@ -18,10 +20,14 @@ namespace rcx
         /// @brief That width. An estimate checks that it's the LEF's.
         double width_um = 0.0;
         double ohms = 0.0;
-        /// @brief To what doesn't switch, such as the substrate and the power
-        /// grid, and to other signals' wires. A wire's is the sum.
+        /// @brief In typical surroundings, to what doesn't switch, such as the
+        /// substrate and the power grid, and to other signals' wires. A wire's
+        /// is the sum. 0 with a table.
         double ground_femtofarads = 0.0;
         double coupling_femtofarads = 0.0;
+        /// @brief Or by what is around it. What goes to signals' wires is
+        /// coupling, and what goes to the power grid is to ground.
+        std::optional<CapacitanceTable> table = std::nullopt;
 
         friend bool operator==(const ModelLayer &, const ModelLayer &) = default;
     };
@@ -67,7 +73,8 @@ namespace rcx
     std::expected<void, std::string> add_layer(Model &model, ModelLayer layer);
     std::expected<void, std::string> add_via(Model &model, ModelVia via);
     std::expected<void, std::string> add_corner(Model &model, ModelCorner corner);
-    // Its own values for a layer or via that the model has already.
+    // Its own values for a layer or via that the model has already. A layer
+    // with a table in the model has one here too.
     std::expected<void, std::string> add_layer(const Model &model, ModelCorner &corner, ModelLayer layer);
     std::expected<void, std::string> add_via(const Model &model, ModelCorner &corner, ModelVia via);
 

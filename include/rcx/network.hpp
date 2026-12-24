@@ -1,6 +1,7 @@
 #pragma once
 // One net's RC network from where its pins are.
 
+#include "rcx/nearby_metal.hpp"
 #include "rcx/wires.hpp"
 
 #include <le/extension.hpp>
@@ -42,5 +43,9 @@ namespace rcx
     /// vertical part on the other, with a via wherever two layers meet and
     /// from each pin up to its wires. The same terminals always give the same
     /// nodes, resistors and capacitances, whatever their order.
-    Network build_network(std::span<const Terminal> terminals, const Wires &wires, double max_segment_um);
+    /// `metal` is needed for the wires on layers with a table.
+    Network build_network(std::span<const Terminal> terminals, const Wires &wires, double max_segment_um, const NearbyMetal *metal = nullptr);
+
+    /// @brief The wires of that network.
+    std::vector<Span> wire_spans(std::span<const Terminal> terminals, const Wires &wires);
 }

@@ -6,6 +6,17 @@
 
 namespace rcx
 {
+    /// @brief Power straps all over a layer, power and ground alike.
+    struct PowerLayer
+    {
+        std::string layer;
+        double width_um = 0.0;
+        /// @brief From one strap to the next.
+        double pitch_um = 0.0;
+
+        friend bool operator==(const PowerLayer &, const PowerLayer &) = default;
+    };
+
     struct Options
     {
         /// @brief The RcCorner to write to, by name, made if there is none.
@@ -28,6 +39,10 @@ namespace rcx
         /// @brief The model's corner. Empty: the one called as the RcCorner
         /// written to, or the only one.
         std::string model_corner;
+        /// @brief A power grid that isn't drawn yet, for a model with tables:
+        /// each layer's straps, in place of the layout's own special wiring on
+        /// that layer.
+        std::vector<PowerLayer> power_layers;
         /// @brief Replace networks that something else made (such as SPEF),
         /// which are left alone otherwise.
         bool replace = false;

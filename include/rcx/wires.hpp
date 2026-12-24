@@ -21,12 +21,17 @@ namespace rcx
         std::string name;
         le::RoutingDirection direction = le::RoutingDirection::NONE;
         double width_um = 0.0;
+        /// @brief From one track to the next; 0 if the LEF doesn't say.
+        double pitch_um = 0.0;
         /// @brief Of a wire of the default width, per micron.
         double ohms = 0.0;
         /// @brief To ground and to other signals' wires, which only a model
         /// tells apart: the LEF's is all to ground.
         double ground_farads = 0.0;
         double coupling_farads = 0.0;
+        /// @brief In place of those two, from a model that says what they are by
+        /// the metal around a wire. See NearbyMetal.
+        std::optional<CapacitanceTable> table = std::nullopt;
 
         friend bool operator==(const WireLayer &, const WireLayer &) = default;
     };

@@ -1,8 +1,12 @@
 #include "rcx/wires.hpp"
 
+#include "rcx/nearby_metal.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <tuple>
+#include <utility>
 
 namespace rcx
 {
@@ -47,6 +51,24 @@ namespace rcx
             return it == all.end() ? nullptr : &*it;
         }
 
+        // Whether a layer's table has what an estimate looks up in it.
+        std::expected<void, std::string> check_table(const Wires &wires, std::uint32_t at)
+        {
+            const WireLayer &wire = wires.layers[at];
+            const CapacitanceTable &table = *wire.table;
+            // Without a PITCH, NearbyMetal says so.
+            if (const double gap = wire.pitch_um - wire.width_um, least = smallest_gap(table); wire.pitch_um > 0.0 && gap < least * (1.0 - 1e-3))
+                return std::unexpected(std::format("starts at a gap of {:g} um, and wires on tracks next to each other are {:g} um apart", least, gap));
+            const std::size_t count = wires.layers.size();
+            for (const auto &[cover, there, which] : {std::tuple{Cover::ABOVE, at + 1 < count, "a layer above it"},
+                                                      {Cover::BELOW, at >= 1, "a layer below it"},
+                                                      {Cover::ABOVE_2, at + 2 < count, "a second layer above it"},
+                                                      {Cover::BELOW_2, at >= 2, "a second layer below it"}})
+                if (there && has(table, cover) && !varies(table, cover))
+                    return std::unexpected(std::format("has rows for {} 0 alone, and the LEF has {}", name(cover), which));
+            return {};
+        }
+
         // Puts a model's R and C in place of the LEF's.
         std::expected<void, std::string> use_model(Wires &wires, const std::vector<std::vector<std::string>> &cuts, const Model &model,
                                                    const Options &options)
@@ -59,7 +81,7 @@ namespace rcx
             for (std::uint32_t i = 0; i < wires.layers.size(); ++i)
             {
                 WireLayer &wire = wires.layers[i];
-                const std::optional<ModelLayer> layer = layer_at(model, corner, wire.name);
+                std::optional<ModelLayer> layer = layer_at(model, corner, wire.name);
                 const bool used = std::ranges::any_of(wires.pairs, [&](const LayerPair &pair) { return pair.horizontal == i || pair.vertical == i; });
                 if (used && !layer)
                     return std::unexpected(std::format("model {} has no layer {}, which wires go on", model.name, wire.name));
@@ -74,6 +96,10 @@ namespace rcx
                 wire.ohms = layer->ohms;
                 wire.ground_farads = layer->ground_femtofarads * kFemtofarad;
                 wire.coupling_farads = layer->coupling_femtofarads * kFemtofarad;
+                wire.table = std::move(layer->table);
+                if (used && wire.table)
+                    if (const auto checked = check_table(wires, i); !checked)
+                        return std::unexpected(std::format("model {}'s table for layer {} {}", model.name, wire.name, checked.error()));
             }
             for (std::uint32_t i = 0; i < cuts.size(); ++i)
             {
@@ -88,6 +114,23 @@ namespace rcx
                     wires.via_ohms[i] += via->ohms;
                     wires.via_farads[i] += via->femtofarads * kFemtofarad;
                 }
+            }
+            return {};
+        }
+
+        std::expected<void, std::string> check_power_layers(const Wires &wires, const Options &options)
+        {
+            if (!options.power_layers.empty() && !NearbyMetal::matters(wires))
+                return std::unexpected("power layers need a model with a table for the layers that wires go on");
+            for (auto it = options.power_layers.begin(); it != options.power_layers.end(); ++it)
+            {
+                if (const auto layer = find_layer(wires.layers, it->layer, "power layer"); !layer)
+                    return std::unexpected(layer.error());
+                if (std::any_of(options.power_layers.begin(), it, [&](const PowerLayer &other) { return other.layer == it->layer; }))
+                    return std::unexpected(std::format("power layer {} is given twice", it->layer));
+                if (!std::isfinite(it->width_um) || !std::isfinite(it->pitch_um) || it->width_um <= 0.0 || it->pitch_um <= it->width_um)
+                    return std::unexpected(std::format("power layer {} needs a width above 0 and a wider pitch, not {:g} and {:g} um", it->layer,
+                                                       it->width_um, it->pitch_um));
             }
             return {};
         }
@@ -168,6 +211,9 @@ namespace rcx
             cut_names.clear();
             WireLayer wire{.id = id, .name = layer.name, .direction = layer.direction};
             wire.width_um = double(layer.width.value_or(0)) / wires.dbu_per_um;
+            // PITCH x y: tracks that run across are one y from the next.
+            const le::Point pitch = layer.pitch_xy.value_or(le::Point{layer.pitch.value_or(0), layer.pitch.value_or(0)});
+            wire.pitch_um = double(layer.direction == le::RoutingDirection::H ? pitch.y : pitch.x) / wires.dbu_per_um;
             if (wire.width_um > 0.0)
             {
                 wire.ohms = layer.resistance.value_or(0.0) / wire.width_um;
@@ -241,6 +287,8 @@ namespace rcx
         if (model)
             if (const auto used = use_model(wires, via_cuts, *model, options); !used)
                 return std::unexpected(used.error());
+        if (const auto checked = check_power_layers(wires, options); !checked)
+            return std::unexpected(checked.error());
         return wires;
     }
 }

@@ -321,6 +321,17 @@ namespace rcx
         return true;
     }
 
+    std::vector<std::pair<le::LayoutId, Transform>> PlacedPins::layouts() const
+    {
+        std::vector<std::pair<le::LayoutId, Transform>> layouts;
+        for (Index hier = 0; hier < frames_.size(); ++hier)
+            if (frames_[hier].block == hier)
+                layouts.emplace_back(frames_[hier].layout, frames_[hier].transform);
+        return layouts;
+    }
+
+    std::optional<le::Rect> PlacedPins::die(const le::ext::ReadView &view) const { return layout_box(view, layout_); }
+
     void PlacedPins::ports_changed(const le::ext::ReadView &view, const le::FlatConnectivity &flat)
     {
         const le::Root &root = view.root();

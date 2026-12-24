@@ -1,5 +1,6 @@
 #include "rcx/estimate.hpp"
 
+#include "rcx/nearby_metal.hpp"
 #include "rcx/network.hpp"
 #include "rcx/placed_pins.hpp"
 
@@ -10,7 +11,9 @@
 #include <oneapi/tbb/task_arena.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
+#include <cmath>
 #include <map>
 #include <memory>
 #include <optional>
@@ -30,6 +33,19 @@ namespace rcx
         // the log holds 65,536 entries, so past a quarter of it there's
         // nothing to gain.
         constexpr std::size_t kMostNamed = 16384;
+
+        template <class Each>
+        void in_parallel(std::size_t count, const Each &each)
+        {
+            // Isolated: while it waits, this thread must not start another
+            // task that wants the session's lock.
+            oneapi::tbb::this_task_arena::isolate([&] {
+                oneapi::tbb::parallel_for(oneapi::tbb::blocked_range<std::size_t>(0, count, 64), [&](const auto &range) {
+                    for (std::size_t i = range.begin(); i != range.end(); ++i)
+                        each(i);
+                });
+            });
+        }
 
         // What one net's network should be.
         struct Wanted
@@ -63,12 +79,66 @@ namespace rcx
             std::uint64_t sequence = 0;
         };
 
+        // Each net's part of the nearby metal: most as a full run found them,
+        // packed together, and those that changed since by themselves.
+        class NetPieces
+        {
+        public:
+            using Piece = NearbyMetal::Piece;
+
+            void assign(const std::vector<std::vector<Piece>> &nets)
+            {
+                changed_.clear();
+                starts_.assign(1, 0);
+                starts_.reserve(nets.size() + 1);
+                for (const std::vector<Piece> &pieces : nets)
+                    starts_.push_back(starts_.back() + pieces.size());
+                pieces_.clear();
+                pieces_.reserve(starts_.back());
+                for (const std::vector<Piece> &pieces : nets)
+                    pieces_.insert(pieces_.end(), pieces.begin(), pieces.end());
+            }
+            std::span<const Piece> of(Index net) const
+            {
+                if (const auto it = changed_.find(net); it != changed_.end())
+                    return it->second;
+                return packed(net);
+            }
+            void set(Index net, std::vector<Piece> pieces) { changed_.insert_or_assign(net, std::move(pieces)); }
+            // Adds the nets that `test` is true for.
+            void find(std::vector<Index> &nets, const auto &test) const
+            {
+                std::vector<char> found(starts_.size() - 1);
+                in_parallel(found.size(), [&](std::size_t net) { found[net] = test(packed(Index(net))) && !changed_.contains(Index(net)); });
+                for (std::size_t net = 0; net < found.size(); ++net)
+                    if (found[net])
+                        nets.push_back(Index(net));
+                for (const auto &[net, pieces] : changed_)
+                    if (test(pieces))
+                        nets.push_back(net);
+            }
+
+        private:
+            std::span<const Piece> packed(Index net) const
+            {
+                return net + 1 < starts_.size() ? std::span(pieces_).subspan(starts_[net], starts_[net + 1] - starts_[net]) : std::span<const Piece>{};
+            }
+
+            std::vector<std::size_t> starts_{0};
+            std::vector<Piece> pieces_;
+            std::unordered_map<Index, std::vector<Piece>> changed_;
+        };
+
         // One estimate and what it needs to be brought up to date. Everything
         // saved here comes from the database at change log sequence `sequence`:
         //  - `wires` from the Technology, its Layers and Vias, `options`, and
         //    the model it names;
         //  - `pins` from the Placements, the cells' and blocks' Abstracts and
         //    Layouts, the physical ports, and the netlist's leaves;
+        //  - `metal` from the top Layout's die area, the special wiring of it
+        //    and the placed blocks' Layouts, options.power_layers, and
+        //    `pieces`; only if the model depends on it;
+        //  - `pieces`, each net's wires in `metal`, from `pins` and `wires`;
         //  - `networks` from the corner's NetParasitics.
         // Planner::find_changes() says how each kind of change reaches them.
         struct Estimate
@@ -93,6 +163,8 @@ namespace rcx
                 le::LayoutId layout;
                 Wires wires;
                 std::optional<PlacedPins> pins;
+                std::optional<NearbyMetal> metal;
+                NetPieces pieces;
                 std::vector<le::NetParasiticsId> networks; // by net
                 std::unordered_map<le::NetParasiticsId, Index> network_nets;
             };
@@ -109,6 +181,8 @@ namespace rcx
         struct Changes
         {
             bool all = false;
+            // The power grid or the die area may have.
+            bool fixed_metal = false;
             std::vector<Index> nets;
         };
 
@@ -157,24 +231,29 @@ namespace rcx
             return changes;
         }
 
-        // The network a net should have, from the database alone.
-        Wanted want(const le::Root &root, const Flat &flat, const PlacedPins &pins, const Wires &wires, const Options &options,
-                    le::RcCornerId corner, Index net)
+        // A net's pins, then its ports, each in an order that depends only on
+        // the database: the connectivity's own changes with edits.
+        struct Member
         {
-            Wanted wanted;
+            le::OccurrenceOf<le::PinId> pin;
+            le::OccurrenceOf<le::PortId> port;
+            std::optional<Terminal> at;
+        };
+        struct Members
+        {
+            Wanted::Kind kind = Wanted::Kind::NONE;
+            std::vector<Member> members;
+            std::size_t pin_count = 0;
+            std::vector<Terminal> terminals; // where each is
+            std::size_t shapeless_pins = 0, unplaced_ports = 0;
+        };
+        Members members_of(const le::Root &root, const Flat &flat, const PlacedPins &pins, Index net)
+        {
+            Members found;
             const Flat::Net &flat_net = flat.nets()[net];
             if (flat_net.removed || flat_net.supply)
-                return wanted;
-
-            // The net's pins, then its ports, each in an order that depends
-            // only on the database: the connectivity's own changes with edits.
-            struct Member
-            {
-                le::OccurrenceOf<le::PinId> pin;
-                le::OccurrenceOf<le::PortId> port;
-                std::optional<Terminal> at;
-            };
-            std::vector<Member> members;
+                return found;
+            std::vector<Member> &members = found.members;
             members.reserve(flat.net_pins(net).size() + flat.net_ports(net).size());
             for (const Index pin : flat.net_pins(net))
             {
@@ -182,10 +261,10 @@ namespace rcx
                 members.push_back({.pin = flat.pin_occurrence(pin), .port = {}, .at = pins.pin(root, flat, pin, shapeless)});
                 if (!members.back().at)
                     return {.kind = Wanted::Kind::UNPLACED};
-                wanted.shapeless_pins += shapeless;
+                found.shapeless_pins += shapeless;
             }
             std::ranges::sort(members, {}, &Member::pin);
-            const std::size_t pin_count = members.size();
+            const std::size_t pin_count = found.pin_count = members.size();
             for (const Index port : flat.net_ports(net))
                 members.push_back({.pin = {}, .port = {.id = flat.ports()[port].port, .occurrence = {}}, .at = pins.port(port)});
             std::ranges::sort(members.begin() + std::ptrdiff_t(pin_count), members.end(), {}, &Member::port);
@@ -193,16 +272,28 @@ namespace rcx
             if (members.size() < 2 || first == members.end())
                 return {};
 
-            std::vector<Terminal> terminals;
-            terminals.reserve(members.size());
+            found.terminals.reserve(members.size());
             for (const Member &member : members)
             {
-                wanted.unplaced_ports += !member.at;
-                terminals.push_back(member.at.value_or(*first->at));
+                found.unplaced_ports += !member.at;
+                found.terminals.push_back(member.at.value_or(*first->at));
             }
-            Network network = build_network(terminals, wires, options.max_segment_um);
+            found.kind = Wanted::Kind::NETWORK;
+            return found;
+        }
 
-            wanted.kind = Wanted::Kind::NETWORK;
+        // The network a net should have, from the database and the metal near
+        // its wires.
+        Wanted want(const le::Root &root, const Flat &flat, const PlacedPins &pins, const Wires &wires, const NearbyMetal *metal,
+                    const Options &options, le::RcCornerId corner, Index net)
+        {
+            Members found = members_of(root, flat, pins, net);
+            Wanted wanted{.kind = found.kind, .shapeless_pins = found.shapeless_pins, .unplaced_ports = found.unplaced_ports};
+            if (found.kind != Wanted::Kind::NETWORK)
+                return wanted;
+            std::vector<Member> &members = found.members;
+            const std::size_t pin_count = found.pin_count;
+            Network network = build_network(found.terminals, wires, options.max_segment_um, metal);
             wanted.length = network.length;
             le::NetParasiticsData &data = wanted.data;
             data.rc_corner = corner;
@@ -267,15 +358,23 @@ namespace rcx
                 if (!wires)
                     return std::unexpected(wires.error());
                 Changes changes = find_changes(*wires);
+                if (changes.fixed_metal && !changes.all && estimate_.saved->metal)
+                    changes.all = estimate_.saved->pins->die(view_) != estimate_.saved->metal->die();
                 if (changes.all)
                 {
-                    start_again(std::move(*wires));
+                    if (const auto started = start_again(std::move(*wires)); !started)
+                    {
+                        estimate_.saved.reset();
+                        return std::unexpected(started.error());
+                    }
                     changes.nets.resize(flat_.nets().size());
                     std::ranges::iota(changes.nets, Index(0));
                 }
                 Estimate::Saved &saved = *estimate_.saved;
                 std::ranges::sort(changes.nets);
                 changes.nets.erase(std::ranges::unique(changes.nets).begin(), changes.nets.end());
+                if (saved.metal && !changes.all)
+                    update_metal(changes);
                 saved.networks.resize(flat_.nets().size());
                 saved.version = flat_.version();
                 saved.sequence = root_.change_log().end_sequence();
@@ -294,7 +393,7 @@ namespace rcx
             // nets, or can't be told.
             Changes find_changes(const Wires &wires)
             {
-                const Changes everything{.all = true, .nets = {}};
+                const Changes everything{.all = true, .fixed_metal = true, .nets = {}};
                 if (!estimate_.saved)
                     return everything;
                 Estimate::Saved &saved = *estimate_.saved;
@@ -306,14 +405,14 @@ namespace rcx
                 if (netlist.all)
                     return everything;
 
-                Changes changes{.all = false, .nets = netlist.nets};
+                Changes changes{.all = false, .fixed_metal = false, .nets = netlist.nets};
                 std::vector<Index> leaves;
                 saved.networks.resize(flat_.nets().size());
                 bool ports = false;
                 std::vector<le::ChangeLogEntry> entries;
                 log.for_each_since(saved.sequence, [&](const le::ChangeLogEntry &entry) { entries.push_back(entry); });
                 for (const le::ChangeLogEntry &entry : entries)
-                    if (!apply(entry, changes.nets, leaves, ports))
+                    if (!apply(entry, changes, leaves, ports))
                         return everything;
 
                 for (const Index leaf : leaves)
@@ -334,7 +433,7 @@ namespace rcx
             }
 
             // What one change reaches. False: everything.
-            bool apply(const le::ChangeLogEntry &entry, std::vector<Index> &nets, std::vector<Index> &leaves, bool &ports)
+            bool apply(const le::ChangeLogEntry &entry, Changes &changes, std::vector<Index> &leaves, bool &ports)
             {
                 Estimate::Saved &saved = *estimate_.saved;
                 const bool bulk = entry.op == le::ChangeOp::BULK;
@@ -363,17 +462,22 @@ namespace rcx
                             leaves.push_back(leaf);
                     return true;
                 case NetParasitics:
-                    return !bulk && network_changed({entry.index, entry.generation}, nets);
+                    return !bulk && network_changed({entry.index, entry.generation}, changes.nets);
                 case PhysicalPort:
                 case PhysicalPortSegment:
                 case Port:
                     ports = true;
+                    return true;
+                case Route:
+                case Wire:
+                    changes.fixed_metal = true;
                     return true;
                 case Shape:
                     if (bulk)
                         return false;
                     if (entry.parent.klass == PhysicalPortSegment)
                         ports = true;
+                    changes.fixed_metal |= entry.parent.klass == Route || entry.parent.klass == Layout;
                     // A cell's pins or outline, or a block's or cell's die area.
                     return entry.parent.klass != TerminalPort && entry.parent.klass != Abstract &&
                            (entry.parent.klass != Layout || !saved.pins->uses_die_areas());
@@ -417,11 +521,15 @@ namespace rcx
             }
 
             // Whether a network of no net here is one that rcx left behind:
-            // its net is gone, and it isn't another design's.
+            // its net is gone, and it isn't another design's. A Schematic
+            // stays when its Design is deleted.
             bool orphan(const le::NetParasiticsData &data) const
             {
+                if (data.source != kSource)
+                    return false;
                 const le::SchematicId of = top_of(root_, data.net);
-                return data.source == kSource && (of == root_.get_design_schematic(estimate_.design) || !root_.get_schematic(of));
+                const le::SchematicData *schematic = root_.get_schematic(of);
+                return !schematic || !root_.get_design(schematic->design) || of == root_.get_design_schematic(estimate_.design);
             }
 
             void keep_network(Index net, le::NetParasiticsId id)
@@ -430,13 +538,145 @@ namespace rcx
                 estimate_.saved->network_nets.insert_or_assign(id, net);
             }
 
-            void start_again(Wires wires)
+            // The special wiring of the Layouts, or what the options have in
+            // its place.
+            FixedMetal fixed_metal() const
+            {
+                const Estimate::Saved &saved = *estimate_.saved;
+                FixedMetal metal(*saved.metal);
+                std::unordered_map<le::LayerId, std::uint32_t> layers;
+                for (std::uint32_t layer = 0; layer < saved.wires.layers.size(); ++layer)
+                    layers.emplace(saved.wires.layers[layer].id, layer);
+                const auto box = [](const Transform &transform, le::Point a, le::Point b) {
+                    a = transform.apply(a);
+                    b = transform.apply(b);
+                    return le::Rect{{std::min(a.x, b.x), std::min(a.y, b.y)}, {std::max(a.x, b.x), std::max(a.y, b.y)}};
+                };
+                for (const auto &[layout, transform] : saved.pins->layouts())
+                    for (const le::RouteId route : root_.get_layout_routes(layout))
+                    {
+                        for (const le::WireId id : root_.get_route_wires(route))
+                        {
+                            const le::WireData &wire = *root_.get_wire(id);
+                            const auto layer = layers.find(wire.layer);
+                            if (!wire.is_special || layer == layers.end())
+                                continue;
+                            // A layer's own width as saved, so that this
+                            // depends on no more than `wires` does.
+                            const auto normal = std::llround(saved.wires.layers[layer->second].width_um * saved.wires.dbu_per_um);
+                            for (const le::WireSegment &segment : wire.segments)
+                                add_wire(metal, layer->second, transform, le::wire_segment_start(segment), le::wire_segment_end(segment),
+                                         segment.width_index == 0 ? normal : le::wire_width(root_, wire, segment.width_index));
+                        }
+                        for (const le::ShapeId id : root_.get_route_shapes(route))
+                        {
+                            const le::ShapeData &shape = *root_.get_shape(id);
+                            const auto layer = layers.find(shape.layer);
+                            if (!shape.is_special || layer == layers.end())
+                                continue;
+                            for (const le::Rect &rect : shape.rects)
+                                metal.add(layer->second, box(transform, rect.ll, rect.ur));
+                            for (const le::Path &path : shape.paths)
+                                for (std::size_t i = 1; i < path.polygon.points.size(); ++i)
+                                    add_wire(metal, layer->second, transform, path.polygon.points[i - 1], path.polygon.points[i], path.width);
+                            for (const le::Polygon &polygon : shape.polygons)
+                            {
+                                std::vector<le::Point> outline;
+                                for (const le::Point point : polygon.points)
+                                    outline.push_back(transform.apply(point));
+                                metal.add(layer->second, outline);
+                            }
+                        }
+                    }
+                for (const PowerLayer &straps : estimate_.options.power_layers)
+                    for (std::uint32_t layer = 0; layer < saved.wires.layers.size(); ++layer)
+                        if (saved.wires.layers[layer].name == straps.layer)
+                            metal.set_straps(layer, straps.width_um, straps.pitch_um, saved.wires.dbu_per_um);
+                return metal;
+            }
+
+            // A straight wire from the middle of one end to that of the other.
+            static void add_wire(FixedMetal &metal, std::uint32_t layer, const Transform &transform, le::Point from, le::Point to, std::int64_t width)
+            {
+                from = transform.apply(from);
+                to = transform.apply(to);
+                const double length = std::hypot(double(to.x - from.x), double(to.y - from.y));
+                if (length <= 0.0 || width <= 0)
+                    return;
+                const std::int64_t x = std::llround(double(from.y - to.y) / length * double(width) / 2.0),
+                                   y = std::llround(double(to.x - from.x) / length * double(width) / 2.0);
+                const std::array<le::Point, 4> outline{{{from.x + x, from.y + y}, {from.x - x, from.y - y}, {to.x - x, to.y - y}, {to.x + x, to.y + y}}};
+                if (x == 0 || y == 0)
+                {
+                    const auto [left, right] = std::ranges::minmax(outline, {}, &le::Point::x);
+                    const auto [low, high] = std::ranges::minmax(outline, {}, &le::Point::y);
+                    metal.add(layer, le::Rect{{left.x, low.y}, {right.x, high.y}});
+                }
+                else
+                    metal.add(layer, outline);
+            }
+
+            // The wires a net's network has, whoever's network it keeps.
+            std::vector<NearbyMetal::Piece> pieces_of(Index net) const
+            {
+                const Estimate::Saved &saved = *estimate_.saved;
+                const Members found = members_of(root_, flat_, *saved.pins, net);
+                if (found.kind != Wanted::Kind::NETWORK)
+                    return {};
+                return saved.metal->pieces(wire_spans(found.terminals, saved.wires));
+            }
+
+            // Brings the nearby metal up to date, and adds the nets whose
+            // capacitance it changes.
+            void update_metal(Changes &changes)
+            {
+                Estimate::Saved &saved = *estimate_.saved;
+                std::vector<std::vector<NearbyMetal::Piece>> pieces(changes.nets.size());
+                in_parallel(pieces.size(), [&](std::size_t i) { pieces[i] = pieces_of(changes.nets[i]); });
+                for (std::size_t i = 0; i < pieces.size(); ++i)
+                {
+                    const std::span<const NearbyMetal::Piece> before = saved.pieces.of(changes.nets[i]);
+                    if (std::ranges::equal(before, pieces[i]))
+                        continue;
+                    saved.metal->remove(before);
+                    saved.metal->add(pieces[i]);
+                    saved.pieces.set(changes.nets[i], std::move(pieces[i]));
+                }
+                if (changes.fixed_metal)
+                    saved.metal->set_fixed(fixed_metal());
+                saved.metal->refresh();
+                saved.pieces.find(changes.nets, [&](std::span<const NearbyMetal::Piece> net) { return saved.metal->changed(net); });
+                std::ranges::sort(changes.nets);
+                changes.nets.erase(std::ranges::unique(changes.nets).begin(), changes.nets.end());
+            }
+
+            std::expected<void, std::string> start_metal()
+            {
+                Estimate::Saved &saved = *estimate_.saved;
+                auto metal = NearbyMetal::make(saved.pins->die(view_).value_or(le::Rect{}), saved.wires);
+                if (!metal)
+                    return std::unexpected(metal.error());
+                saved.metal = std::move(*metal);
+                std::vector<std::vector<NearbyMetal::Piece>> pieces(flat_.nets().size());
+                in_parallel(pieces.size(), [&](std::size_t net) { pieces[net] = pieces_of(Index(net)); });
+                for (const auto &net : pieces)
+                    saved.metal->add(net);
+                saved.pieces.assign(pieces);
+                saved.metal->set_fixed(fixed_metal());
+                saved.metal->refresh();
+                return {};
+            }
+
+            std::expected<void, std::string> start_again(Wires wires)
             {
                 Estimate::Saved &saved = estimate_.saved.emplace();
                 saved.connectivity = connectivity_;
                 saved.layout = root_.get_design_layout(estimate_.design);
                 saved.wires = std::move(wires);
                 saved.pins.emplace(view_, flat_, saved.layout, saved.wires);
+                if (NearbyMetal::matters(saved.wires))
+                    if (const auto started = start_metal(); !started)
+                        return started;
                 saved.networks.resize(flat_.nets().size());
                 plan_.remove.clear();
                 for (const le::NetParasiticsId id : root_.get_rc_corner_net_parasitics(estimate_.corner))
@@ -466,6 +706,7 @@ namespace rcx
                     }
                     keep_network(net, id);
                 }
+                return {};
             }
 
             // Compares what each net has with what it should.
@@ -473,20 +714,12 @@ namespace rcx
             {
                 const Estimate::Saved &saved = *estimate_.saved;
                 std::vector<Wanted> wanted(nets.size());
-                const auto one = [&](std::size_t i) {
-                    wanted[i] = want(root_, flat_, *saved.pins, saved.wires, estimate_.options, estimate_.corner, nets[i]);
+                in_parallel(nets.size(), [&](std::size_t i) {
+                    wanted[i] = want(root_, flat_, *saved.pins, saved.wires, saved.metal ? &*saved.metal : nullptr, estimate_.options, estimate_.corner, nets[i]);
                     // Most are as they were: don't hold both.
                     const le::NetParasiticsData *have = root_.get_net_parasitics(saved.networks[nets[i]]);
                     if (have && wanted[i].kind == Wanted::Kind::NETWORK && same_network(*have, wanted[i].data))
                         wanted[i].data = {};
-                };
-                // Isolated: while it waits, this thread must not start another
-                // task that wants the session's lock.
-                oneapi::tbb::this_task_arena::isolate([&] {
-                    oneapi::tbb::parallel_for(oneapi::tbb::blocked_range<std::size_t>(0, nets.size(), 64), [&](const auto &range) {
-                        for (std::size_t i = range.begin(); i != range.end(); ++i)
-                            one(i);
-                    });
                 });
 
                 Report &report = plan_.report;
@@ -549,8 +782,9 @@ namespace rcx
             Plan plan_;
         };
 
-        // Makes a plan's edits. The database is as the plan was made from.
-        std::expected<void, std::string> write(le::ext::WriteView &view, Estimate &estimate, Plan &plan)
+        // Makes a plan's edits, calling keep_up() every so many. The database is
+        // as the plan was made from, but for other estimates' networks.
+        std::expected<void, std::string> write(le::ext::WriteView &view, Estimate &estimate, Plan &plan, auto &keep_up)
         {
             Estimate::Saved &saved = *estimate.saved;
             const auto forget = [&](Index net, le::NetParasiticsId id) {
@@ -563,6 +797,8 @@ namespace rcx
                 saved.network_nets.insert_or_assign(id, net);
             };
             std::vector<le::NetParasiticsId> remove = std::move(plan.remove);
+            // Of a design that is gone: another's plan may have it too.
+            std::erase_if(remove, [&](le::NetParasiticsId id) { return !view.root().get_net_parasitics(id); });
             for (const le::NetParasiticsId id : remove)
                 if (const auto it = saved.network_nets.find(id); it != saved.network_nets.end())
                     forget(Index(it->second), id);
@@ -572,9 +808,12 @@ namespace rcx
                     remove.push_back(edit.id);
                     forget(edit.net, edit.id);
                 }
-            if (!remove.empty())
-                if (const auto deleted = view.delete_net_parasitics_batch(remove); !deleted)
+            for (std::span<const le::NetParasiticsId> rest = remove; !rest.empty(); rest = rest.subspan(std::min(rest.size(), kMostNamed)))
+            {
+                if (const auto deleted = view.delete_net_parasitics_batch(rest.first(std::min(rest.size(), kMostNamed))); !deleted)
                     return std::unexpected(deleted.error());
+                keep_up();
+            }
 
             std::vector<Index> nets;
             std::vector<le::NetParasiticsData> create;
@@ -590,6 +829,7 @@ namespace rcx
                 }
                 if (const auto updated = view.update_net_parasitics(edit.id, changes_to(*edit.data)); !updated)
                     return std::unexpected(updated.error());
+                keep_up();
             }
             if (create.size() > kMostNamed)
             {
@@ -607,8 +847,6 @@ namespace rcx
                         return std::unexpected(id.error());
                     keep(nets[i], *id);
                 }
-            // Its own edits are in what it saves already.
-            saved.sequence = view.root().change_log().end_sequence();
             return {};
         }
 
@@ -655,49 +893,96 @@ namespace rcx
             return get_model(ctx, options.model);
         }
 
-        // Plans with the session locked for reading, so that the GUI keeps
-        // drawing, then writes; again if something was edited in between.
-        std::expected<Report, std::string> run(le::ext::ExtensionContext &ctx, Estimate &estimate)
+        // The log from `begin` on is rcx's own edits: no news to the estimates
+        // that were up to date then.
+        void pass_over(State &state, const le::Root &root, std::uint64_t begin)
         {
-            const auto model = model_of(ctx, estimate.options);
-            if (!model)
-                return std::unexpected(model.error());
-            // A model that had no corners may have been made again with one.
-            if (*model)
+            for (Estimate &estimate : state.estimates | std::views::values)
+                if (estimate.saved && estimate.saved->sequence == begin)
+                    estimate.saved->sequence = root.change_log().end_sequence();
+        }
+
+        // Plans with the session locked for reading, so that the GUI keeps
+        // drawing, then writes; again if something was edited in between. All of
+        // `estimates` in one go: each reads the log up to the same point, and
+        // what is written after that isn't news to any.
+        std::expected<std::vector<Report>, std::string> run(le::ext::ExtensionContext &ctx, State &state, std::span<Estimate *const> estimates)
+        {
+            std::vector<std::optional<Model>> models;
+            for (Estimate *estimate : estimates)
             {
-                const auto chosen = choose_corner(**model, estimate.options, {});
-                if (!chosen)
-                    return std::unexpected(chosen.error());
-                estimate.options.model_corner = *chosen;
+                auto model = model_of(ctx, estimate->options);
+                if (!model)
+                    return std::unexpected(model.error());
+                // A model that had no corners may have been made again with one.
+                if (*model)
+                {
+                    const auto chosen = choose_corner(**model, estimate->options, {});
+                    if (!chosen)
+                        return std::unexpected(chosen.error());
+                    estimate->options.model_corner = *chosen;
+                }
+                models.push_back(std::move(*model));
             }
+            // What they save says that their plans were carried out.
+            const auto forget = [](std::span<Estimate *const> planned) {
+                for (Estimate *estimate : planned)
+                    estimate->saved.reset();
+            };
             while (true)
             {
-                std::optional<Plan> plan;
+                std::vector<Plan> plans;
                 {
                     const le::ext::ReadView view = ctx.read();
-                    const auto flat = view.connectivity(estimate.design);
-                    if (!flat)
-                        return std::unexpected(flat.error());
-                    std::expected<Plan, std::string> made = Planner(view, estimate, *flat, technology_of(view), *model).plan();
-                    if (!made)
-                        return std::unexpected(made.error());
-                    plan = std::move(*made);
+                    for (std::size_t i = 0; i < estimates.size(); ++i)
+                    {
+                        const auto flat = view.connectivity(estimates[i]->design);
+                        std::expected<Plan, std::string> made =
+                            flat ? Planner(view, *estimates[i], *flat, technology_of(view), models[i]).plan() : std::unexpected(flat.error());
+                        if (!made)
+                        {
+                            forget(estimates.first(i));
+                            return std::unexpected(made.error());
+                        }
+                        plans.push_back(std::move(*made));
+                    }
                 }
-                if (plan->write.empty() && plan->remove.empty())
-                    return plan->report;
+                std::vector<Report> reports;
+                for (const Plan &plan : plans)
+                    reports.push_back(plan.report);
+                if (std::ranges::all_of(plans, [](const Plan &plan) { return plan.write.empty() && plan.remove.empty(); }))
+                    return reports;
+
                 le::ext::WriteView view = ctx.write();
-                if (view.root().mutation_version() != plan->mutation_version || view.root().change_log().end_sequence() != plan->sequence)
+                const le::Root &root = view.root();
+                const std::uint64_t begin = root.change_log().end_sequence();
+                if (root.mutation_version() != plans.front().mutation_version || begin != plans.front().sequence)
                 {
-                    estimate.saved.reset(); // it says the plan was carried out
+                    forget(estimates);
                     continue;
                 }
-                if (const auto written = write(view, estimate, *plan); !written)
-                {
-                    view.fail();
-                    estimate.saved.reset();
-                    return std::unexpected(written.error());
-                }
-                return plan->report;
+                // The connectivity follows the change log only when asked, or
+                // as the view ends. Left behind by more than the log holds,
+                // it's built again, and then the next update has to start again.
+                auto keep_up = [&, last = begin]() mutable {
+                    if (root.change_log().end_sequence() - last < kMostNamed)
+                        return;
+                    last = root.change_log().end_sequence();
+                    for (const Estimate &estimate : state.estimates | std::views::values)
+                        if (estimate.saved)
+                            (void)view.connectivity(estimate.design);
+                };
+                for (std::size_t i = 0; i < estimates.size(); ++i)
+                    if (const auto written = write(view, *estimates[i], plans[i], keep_up); !written)
+                    {
+                        view.fail();
+                        forget(estimates);
+                        return std::unexpected(written.error());
+                    }
+                pass_over(state, root, begin);
+                for (Estimate *estimate : estimates) // one may be new
+                    estimate->saved->sequence = root.change_log().end_sequence();
+                return reports;
             }
         }
     }
@@ -749,6 +1034,7 @@ namespace rcx
             if (!estimate.corner.valid())
             {
                 le::ext::WriteView view = ctx.write();
+                const std::uint64_t begin = view.root().change_log().end_sequence();
                 const auto made = view.create_rc_corner({.name = corner});
                 if (!made)
                 {
@@ -756,16 +1042,18 @@ namespace rcx
                     return std::unexpected(made.error());
                 }
                 estimate.corner = *made;
+                pass_over(state, view.root(), begin);
             }
-            std::expected<Report, std::string> report = run(ctx, estimate);
-            if (!report)
+            const std::array<Estimate *, 1> only{&estimate};
+            const auto reports = run(ctx, state, only);
+            if (!reports)
             {
                 step.fail();
-                return report;
+                return std::unexpected(reports.error());
             }
             see(ctx.read().root(), estimate);
             state.estimates.insert_or_assign({estimate.design, estimate.corner}, std::move(estimate));
-            return report;
+            return reports->front();
         });
     }
 
@@ -787,18 +1075,10 @@ namespace rcx
             if (live.empty())
                 return std::unexpected("there is no estimate to update: run rcx_estimate first");
 
-            std::vector<Report> reports;
             le::ext::Transaction step = ctx.transaction("rcx_update");
-            for (Estimate *estimate : live)
-            {
-                std::expected<Report, std::string> report = run(ctx, *estimate);
-                if (!report)
-                {
-                    step.fail();
-                    return std::unexpected(report.error());
-                }
-                reports.push_back(std::move(*report));
-            }
+            auto reports = run(ctx, state, live);
+            if (!reports)
+                step.fail();
             return reports;
         });
     }
