@@ -139,7 +139,7 @@ proc rcx::_model_command {command kind arguments defaults {optional {}}} {
     if {$kind ne "units"} {
         set arguments [lassign $arguments name]
         if {$name eq "" || [string match -* $name]} {
-            error "$command: needs the $kind's name first"
+            error "$command: needs the [expr {$kind eq "route_factors" ? "layer or via" : $kind}]'s name first"
         }
         append command " $name"
         lappend values [rcx::_name [expr {$kind eq "corner" ? "rc_corner" : "layer"}] $name]
@@ -231,13 +231,51 @@ register_command_help rcx_report_layers \
 
 # --- Models ---
 
+# The comment above the command at `frame`, if that is in a file: for a model
+# that says where its values are from, and may be written to a file again.
+proc rcx::_comment_above {frame} {
+    if {[dict get $frame type] ne "source" || [catch {open [dict get $frame file]} file]} {
+        return ""
+    }
+    set above {}
+    try {
+        for {set line 1} {$line < [dict get $frame line] && [gets $file text] >= 0} {incr line} {
+            lappend above [string trim $text]
+        }
+    } finally {
+        close $file
+    }
+    while {[llength $above] && [lindex $above end] eq ""} {
+        set above [lrange $above 0 end-1]
+    }
+    set comment {}
+    while {[string match "#*" [lindex $above end]]} {
+        set comment [linsert $comment 0 [regsub {^# ?} [lindex $above end] ""]]
+        set above [lrange $above 0 end-1]
+    }
+    # rcx_write_model writes this one anew.
+    if {[string match "RC model *, written by rcx on *" [lindex $comment 0]]} {
+        set comment [lrange $comment 1 end]
+    }
+    # A line each, so that an empty last one counts too.
+    set lines ""
+    foreach line $comment {
+        append lines $line "\n"
+    }
+    return $lines
+}
+
 proc rcx_model {args} {
     rcx::_help rcx_model $args
     if {[llength $args] != 2} {
         error "rcx_model: takes a name and a block in braces"
     }
     lassign $args name block
-    if {[rcx_begin_model_cmd $name] != 0} {
+    # Tcl has no frame for a caller that isn't a script, such as `after`.
+    if {[catch {info frame -1} frame]} {
+        set frame {type eval}
+    }
+    if {[rcx_begin_model_cmd $name [rcx::_comment_above $frame]] != 0} {
         error "rcx_model $name: [rcx_last_error_cmd]"
     }
     rcx::_run_block "rcx_model $name" $block rcx_end_model_cmd
@@ -245,7 +283,7 @@ proc rcx_model {args} {
 }
 register_command_help rcx_model \
     "rcx_model \[-help\] <name> <block> - Makes a model of a process's R and C, for rcx_estimate -model" \
-    "Makes a model of a process: the resistance and capacitance of its wires and vias, and how they differ at its corners. The block is Tcl, run where the command is, with four more commands: rcx_units, first, then rcx_layer, rcx_via and rcx_corner. Every value is checked, and a model is only made if all are right: after an error, one of this name made before is still there. Otherwise it takes that one's place, and rcx_update brings the estimates made with it up to date. A model lasts as long as the session, isn't saved with the database, and isn't an undo step. Returns the name. Docs: MODEL_FILES.md." \
+    "Makes a model of a process: the resistance and capacitance of its wires and vias, and how they differ at its corners. The block is Tcl, run where the command is, with five more commands: rcx_units, first, then rcx_layer, rcx_via, rcx_route_factors and rcx_corner. Every value is checked, and a model is only made if all are right: after an error, one of this name made before is still there. Otherwise it takes that one's place, and rcx_update brings the estimates made with it up to date. A model lasts as long as the session, isn't saved with the database, and isn't an undo step. Returns the name. The comment right above the command in a file, such as the SPEF files that it's from, stays with the model for rcx_write_model. Docs: MODEL_FILES.md." \
     {
         {<name> {type str required 1 description {The model's name}}}
         {<block> {type str required 1 description {The commands that make it, in braces}}}
@@ -296,6 +334,21 @@ register_command_help rcx_via \
         {<cut_layer> {type str required 1 description {The cut layer it goes through, as the LEF calls it}}}
         {-resistance {type double required 1 description {Resistance of one via}}}
         {-capacitance {type double required 0 description {Capacitance of one via to ground, on top of its wires' (default 0)}}}
+        {-help {type flag required 0 description {Show this usage message and return immediately}}}
+    }
+
+proc rcx_route_factors {args} {
+    rcx::_help rcx_route_factors $args
+    rcx::_model_command rcx_route_factors route_factors $args {-resistance 1 -ground_capacitance 1 -coupling_capacitance 1}
+}
+register_command_help rcx_route_factors \
+    "rcx_route_factors \[-help\] <name> \[-resistance <factor>\] \[-ground_capacitance <factor>\] \[-coupling_capacitance <factor>\] - Gives a model what to multiply a layer's estimates by" \
+    "In an rcx_model block, after the layer or via: what rcx_estimate multiplies the R and C of that layer's wires, or of that cut layer's vias, by, at every corner. An estimate can't see the detours and the extra vias that a router will make, and these make up for them on average. rcx_fit_route_factors finds them from finished designs. Docs: ROUTE_FACTORS.md." \
+    {
+        {<name> {type str required 1 description {The routing layer or cut layer, as the LEF calls it}}}
+        {-resistance {type double required 0 description {Multiplies the resistance, above 0 (default 1)}}}
+        {-ground_capacitance {type double required 0 description {Multiplies the capacitance to what doesn't switch, 0 or more (default 1)}}}
+        {-coupling_capacitance {type double required 0 description {Multiplies the capacitance to other signals' wires, 0 or more (default 1). Not for a cut layer}}}
         {-help {type flag required 0 description {Show this usage message and return immediately}}}
     }
 
@@ -392,7 +445,7 @@ proc rcx_read_test_layout {args} {
         error "rcx_read_test_layout: takes a model's name and a test layout's list, then options with their values"
     }
     set options [lassign $args name list]
-    set options [rcx::_options rcx_read_test_layout $options {-spef {} -limit 2}]
+    set options [rcx::_options rcx_read_test_layout $options {-spef {} -limit 2 -report {}}]
     dict with options {}
     if {![rcx::_is_number ${-limit}] || !(${-limit} >= 0)} {
         error "rcx_read_test_layout: -limit takes a percentage of 0 or more, got \"${-limit}\""
@@ -405,16 +458,75 @@ proc rcx_read_test_layout {args} {
     foreach {corner file} $files {
         lappend lines [rcx::_name rc_corner $corner] $file
     }
-    rcx::_finish rcx_read_test_layout [rcx_read_test_layout_cmd $name $list [join $lines "\n"] [expr {${-limit} / 100.0}]]
+    rcx::_finish rcx_read_test_layout [rcx_read_test_layout_cmd $name $list [join $lines "\n"] [expr {${-limit} / 100.0}] ${-report}]
     return $name
 }
 register_command_help rcx_read_test_layout \
-    "rcx_read_test_layout \[-help\] <model> <list> -spef <files> \[-limit percent\] - Makes a model from an extracted test layout" \
+    "rcx_read_test_layout \[-help\] <model> <list> -spef <files> \[-limit percent\] \[-report filename\] - Makes a model from an extracted test layout" \
     "Makes a model of a process from what an extractor found in a layout that rcx_write_test_layout wrote: a table of each layer's capacitance, its resistance, and the R and C of the vias between them, at each corner. Prints how far the model is from the wires that check what its tables leave out. Needs no technology and doesn't change the database. The model is as one made with rcx_model: rcx_write_model writes it as a file, which starts with the SPEF files it's from. Returns its name. Docs: TEST_LAYOUTS.md." \
     {
         {<model> {type str required 1 description {The model's name. It takes the place of one of that name}}}
         {<list> {type file required 1 description {The test layout's list, name.tiles}}}
         {-spef {type str required 1 description {The extracted layout: one SPEF file, or a corner and a file for each corner, as {typ typ.spef cworst cworst.spef}}}}
         {-limit {type double required 0 description {Mark the checks that are further off than this, in percent (default 2)}}}
+        {-report {type file required 0 description {Also write how far off the checks are to this file, at each corner, with nothing else about the process in it: layers and corners have numbers, and there are no R or C}}}
+        {-help {type flag required 0 description {Show this usage message and return immediately}}}
+    }
+
+# --- Route factors ---
+
+proc rcx_write_routed_nets {args} {
+    rcx::_help rcx_write_routed_nets $args
+    if {[llength $args] % 2 == 0 || [string match -* [lindex $args 0]]} {
+        error "rcx_write_routed_nets: takes a file, then options with their values"
+    }
+    set options [lassign $args path]
+    set options [rcx::_options rcx_write_routed_nets $options [concat {-rc_corner {} -power_layers {}} $rcx::layer_defaults]]
+    dict with options {}
+    if {${-model} eq ""} {
+        error "rcx_write_routed_nets: needs -model"
+    }
+    rcx::_finish rcx_write_routed_nets [rcx_write_routed_nets_cmd $path [rcx::_name rc_corner ${-rc_corner}] ${-model} [rcx::_name rc_corner ${-model_corner}] \
+        [rcx::_name layer ${-min_layer}] [rcx::_name layer ${-max_layer}] [rcx::_lengths rcx_write_routed_nets ${-pair_lengths}] \
+        [rcx::_power_layers rcx_write_routed_nets ${-power_layers}]]
+    return $path
+}
+register_command_help rcx_write_routed_nets \
+    "rcx_write_routed_nets \[-help\] <filename> -model <name> \[-rc_corner name\] \[-model_corner name\] \[-min_layer layer\] \[-max_layer layer\] \[-pair_lengths lengths\] \[-power_layers layers\] - Writes a finished design's extracted RC beside its estimates" \
+    "For every signal net of the current layout, writes the R and C that an extractor found on its finished route, read with read_spef, and what rcx_estimate would give it from the placement alone, layer by layer and before any route factors. rcx_fit_route_factors takes such files, one for each design. Doesn't change the database. Returns the file. Docs: ROUTE_FACTORS.md." \
+    {
+        {<filename> {type file required 1 description {The file to write}}}
+        {-model {type str required 1 description {The model to fit route factors for}}}
+        {-rc_corner {type str required 0 description {The RC corner that the SPEF was read at, by name or token (default: the only one)}}}
+        {-model_corner {type str required 0 description {The model's corner (default: the one with the RC corner's name, or the model's only one)}}}
+        {-min_layer {type str required 0 description {As for rcx_estimate: give the same ones there as here}}}
+        {-max_layer {type str required 0 description {As for rcx_estimate}}}
+        {-pair_lengths {type str required 0 description {As for rcx_estimate}}}
+        {-power_layers {type str required 0 description {As for rcx_estimate, but rarely needed, as a finished design has its power grid}}}
+        {-help {type flag required 0 description {Show this usage message and return immediately}}}
+    }
+
+proc rcx_fit_route_factors {args} {
+    rcx::_help rcx_fit_route_factors $args
+    if {[llength $args] % 2 == 0 || [string match -* [lindex $args 0]]} {
+        error "rcx_fit_route_factors: takes a model's name, then options with their values"
+    }
+    set options [lassign $args name]
+    set options [rcx::_options rcx_fit_route_factors $options {-designs {} -check {} -report {}}]
+    dict with options {}
+    if {![llength ${-designs}]} {
+        error "rcx_fit_route_factors: needs -designs, a list of files from rcx_write_routed_nets"
+    }
+    rcx::_finish rcx_fit_route_factors [rcx_fit_route_factors_cmd $name [join ${-designs} "\n"] [join ${-check} "\n"] ${-report}]
+    return $name
+}
+register_command_help rcx_fit_route_factors \
+    "rcx_fit_route_factors \[-help\] <model> -designs <files> \[-check <files>\] \[-report filename\] - Fits a model's route factors to finished designs, and reports the errors" \
+    "Finds the route factors that bring the estimates of finished designs closest to what an extractor found on their routes, and puts them in the model, in place of any that it has. rcx_update then brings the estimates made with it up to date, and rcx_write_model writes them too. Prints how far off each design's nets are, with the factors and without. Doesn't change the database. Returns the model's name. Docs: ROUTE_FACTORS.md." \
+    {
+        {<model> {type str required 1 description {The model, with the same values as when the files were written}}}
+        {-designs {type str required 1 description {The files to fit to, from rcx_write_routed_nets}}}
+        {-check {type str required 0 description {Files of designs to keep out of the fit: only their errors show how far off a new design will be}}}
+        {-report {type file required 0 description {Also write the errors to this file, with nothing else about the process or the designs in it: these, their layers and files have numbers, lengths are in tracks, and there are no R, C or factors}}}
         {-help {type flag required 0 description {Show this usage message and return immediately}}}
     }

@@ -27,6 +27,8 @@ needs from the LEF, and what it leaves out.
 corners in a Tcl file, when the LEF has none or they are far off.
 [docs/TEST_LAYOUTS.md](docs/TEST_LAYOUTS.md) says how to get those values from an
 extractor that you trust.
+[docs/ROUTE_FACTORS.md](docs/ROUTE_FACTORS.md) says how to correct estimates for
+what your router does, from designs that are finished, and how far off they are.
 
 ## Commands
 
@@ -35,10 +37,12 @@ extractor that you trust.
 | `rcx_estimate` | Estimates every net of the current layout |
 | `rcx_update` | Brings the estimates up to date after edits, doing only the nets that changed |
 | `rcx_report_layers` | Prints the R and C of each layer, and the branches that go on it |
-| `rcx_model` | Makes a model of a process's R and C, with `rcx_units`, `rcx_layer`, `rcx_via` and `rcx_corner` in its block |
+| `rcx_model` | Makes a model of a process's R and C, with `rcx_units`, `rcx_layer`, `rcx_via`, `rcx_route_factors` and `rcx_corner` in its block |
 | `rcx_write_model` | Writes a model as a Tcl file |
 | `rcx_write_test_layout` | Writes a layout of wires and vias to extract, to make a model from |
 | `rcx_read_test_layout` | Makes a model from that layout's SPEF, and says how far it is from the wires that check it |
+| `rcx_write_routed_nets` | Writes what an extractor found for each net of a finished design, beside its estimate |
+| `rcx_fit_route_factors` | Fits a model's route factors to such designs, and reports the errors with nothing else about them |
 
 `help <command>` in `le_shell` lists their options.
 

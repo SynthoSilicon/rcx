@@ -4,12 +4,15 @@ le_add_extension(rcx
     # (#include "rcx/estimate.hpp").
     CORE_SOURCES
         src/capacitance_table.cpp
+        src/error_report.cpp
         src/estimate.cpp
         src/model.cpp
         src/nearby_metal.cpp
         src/network.cpp
         src/placed_pins.cpp
         src/read_test_layout.cpp
+        src/route_factors.cpp
+        src/routed_nets.cpp
         src/source_file.cpp
         src/steiner.cpp
         src/test_layout.cpp
@@ -18,12 +21,15 @@ le_add_extension(rcx
     LINK          le::tbb
     TESTS
         tests/unit/capacitance_table_test.cpp
+        tests/unit/error_report_test.cpp
         tests/unit/estimate_test.cpp
         tests/unit/model_test.cpp
         tests/unit/nearby_metal_test.cpp
         tests/unit/network_test.cpp
         tests/unit/placed_pins_test.cpp
         tests/unit/read_test_layout_test.cpp
+        tests/unit/route_factors_test.cpp
+        tests/unit/routed_nets_test.cpp
         tests/unit/source_file_test.cpp
         tests/unit/steiner_test.cpp
         tests/unit/test_layout_test.cpp

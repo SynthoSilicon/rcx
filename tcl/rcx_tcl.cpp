@@ -1,8 +1,11 @@
 // rcx's Tcl commands' C++ (built into the le_tcl module only): thin wrappers
 // that make a context for the console's session and call the core.
 
+#include "rcx/error_report.hpp"
 #include "rcx/estimate.hpp"
 #include "rcx/read_test_layout.hpp"
+#include "rcx/route_factors.hpp"
+#include "rcx/routed_nets.hpp"
 
 #include <le/extension_tcl.hpp>
 
@@ -11,6 +14,7 @@
 #include <cstdlib>
 #include <expected>
 #include <format>
+#include <fstream>
 #include <map>
 #include <optional>
 #include <sstream>
@@ -131,48 +135,57 @@ namespace
         return text;
     }
 
-    // What the model is made of, and a table of how far off its checks are: a
-    // line for each check and a column for each layer, with the worst corner's.
+    std::string count(std::size_t number, const char *what) { return std::format("{} {}{}", number, what, number == 1 ? "" : "s"); }
+
     std::string describe(const rcx::TestLayoutModel &made, double limit)
     {
-        const auto count = [](std::size_t number, const char *what) { return std::format("{} {}{}", number, what, number == 1 ? "" : "s"); };
         std::string text = std::format("rcx: model {}: {} and {} at {}, from {} and {}\n", made.model.name, count(made.model.layers.size(), "layer"),
                                        count(made.model.vias.size(), "cut layer"), count(std::max<std::size_t>(made.model.corners.size(), 1), "corner"),
                                        count(made.wires - made.unused_wires, "wire"), count(made.chains, "via chain"));
         if (made.unused_wires > 0)
             text += std::format("rcx: {} of rules' widths left out: a model has each layer's own width only\n", count(made.unused_wires, "wire"));
-        std::vector<std::string> checks;
-        std::map<std::pair<std::string, std::string>, const rcx::CheckError *> worst; // by check and layer
-        for (const rcx::CheckError &error : made.errors)
+        return text + rcx::check_table(made, limit);
+    }
+
+    // The names that the error report has numbers for, and the factors.
+    std::string describe(const rcx::RouteFit &fit)
+    {
+        std::string text = std::format("rcx: route factors of model {}\n{:<14}{:>12}{:>8}{:>10}\n", fit.model.name, "", "Resistance", "Ground", "Coupling");
+        const rcx::RoutedNets &design = fit.designs.front().nets;
+        for (const rcx::RouteFactors &factors : fit.model.route_factors)
         {
-            if (!std::ranges::contains(checks, error.check))
-                checks.push_back(error.check);
-            const rcx::CheckError *&at = worst[{error.check, error.layer}];
-            if (!at || std::abs(error.error) > std::abs(at->error))
-                at = &error;
+            const bool layer = std::ranges::contains(design.layers, factors.name);
+            text += std::format("{:<14}{:>12.4g}{:>8.4g}{:>10}\n", factors.name, factors.resistance, factors.ground_capacitance,
+                                layer ? std::format("{:.4g}", factors.coupling_capacitance) : "-");
         }
-        text += std::format("How far the model is from what was extracted, in %{}:\n{:<20}", made.model.corners.size() > 1 ? ", at the worst corner" : "", "");
-        const auto width = [](const rcx::ModelLayer &layer) { return std::max<std::size_t>(layer.name.size(), 7) + 2; };
-        for (const rcx::ModelLayer &layer : made.model.layers)
-            text += std::format("{:>{}} ", layer.name, width(layer));
         text += "\n";
-        std::size_t beyond = 0;
-        for (const std::string &check : checks)
-        {
-            text += std::format("{:<20}", check);
-            for (const rcx::ModelLayer &layer : made.model.layers)
-            {
-                const auto at = worst.find({check, layer.name});
-                const bool far = at != worst.end() && std::abs(at->second->error) > limit;
-                beyond += far;
-                // + 0.0, as -0.0 is no error either.
-                text += std::format("{:>{}}", at == worst.end() ? "- " : std::format("{:+.1f}{}", std::round(1000.0 * at->second->error) / 10.0 + 0.0, far ? "*" : " "), width(layer) + 1);
-            }
-            text += "\n";
-        }
-        if (beyond > 0)
-            text += std::format("* {} more than {:g}% off: TEST_LAYOUTS.md says what each one checks\n", beyond == 1 ? "is" : "are", 100.0 * limit);
-        return text;
+        for (std::size_t i = 0; i < design.wire_layers.size(); ++i)
+            text += std::format("{} {} is {}", i == 0 ? "rcx: below," : ",", std::format("layer {}", i + 1), design.layers[design.wire_layers[i]]);
+        text += "\n";
+        for (std::size_t i = 0; i < fit.designs.size(); ++i)
+            text += std::format("rcx: design {} is {}, from {}\n", i + 1, fit.designs[i].nets.design, fit.designs[i].path);
+        return text + "\n";
+    }
+
+    std::vector<std::string> lines_of(const char *text)
+    {
+        std::vector<std::string> lines;
+        std::istringstream in(text);
+        for (std::string line; std::getline(in, line);)
+            lines.push_back(line);
+        return lines;
+    }
+
+    // Writes a file whole, or says why it can't be.
+    std::expected<void, std::string> write_file(const char *path, const auto &write)
+    {
+        std::ofstream file(path);
+        if (file)
+            write(file);
+        file.close();
+        if (!file)
+            return std::unexpected(std::format("can't write {}", path));
+        return {};
     }
 }
 
@@ -225,11 +238,14 @@ int rcx_report_layers_cmd(const char *model, const char *model_corner, const cha
                                         .model_corner = model_corner});
     if (!wires)
         return fail(ctx, wires.error());
-    // The least and the most that a layer's table has, if any layer has one.
+    // The least and the most that a layer's table has, if any layer has one, and
+    // what is multiplied by a factor afterwards.
     const bool tables = std::ranges::any_of(wires->layers, [](const rcx::WireLayer &layer) { return layer.table.has_value(); });
+    const bool factors = std::ranges::any_of(wires->layers, [](const rcx::WireLayer &layer) { return layer.ground_factor != 1.0 || layer.coupling_factor != 1.0; });
+    const auto in_factors = [&](const std::string &shown) { return factors ? std::format(" {:>18}", shown) : std::string{}; };
     const auto in_table = [&](const std::string &shown) { return tables ? std::format(" {:>16}", shown) : std::string{}; };
     std::string text = std::format("{:<12} {:<10} {:>10} {:>12} {:>13} {:>15}{} {:>10} {:>10}  {}\n", "Layer", "Direction", "Width um", "Ohm/um",
-                                   "Ground fF/um", "Coupling fF/um", in_table("Table fF/um"), "Via ohm", "Via fF", "Branches");
+                                   "Ground fF/um", "Coupling fF/um", in_table("Table fF/um") + in_factors("Ground, coupling x"), "Via ohm", "Via fF", "Branches");
     for (std::size_t i = 0; i < wires->layers.size(); ++i)
     {
         const rcx::WireLayer &layer = wires->layers[i];
@@ -254,7 +270,7 @@ int rcx_report_layers_cmd(const char *model, const char *model_corner, const cha
         }
         text += std::format("{:<12} {:<10} {:>10.4g} {:>12.4g} {:>13} {:>15}{} {:>10} {:>10}  {}\n", layer.name, direction, layer.width_um, layer.ohms,
                             shown(layer.ground_farads), shown(layer.coupling_farads),
-                            in_table(range),
+                            in_table(range) + in_factors(layer.table ? std::format("{:.4g}, {:.4g}", layer.ground_factor, layer.coupling_factor) : "-"),
                             top ? "-" : std::format("{:.4g}", wires->via_ohms[i]),
                             top ? "-" : std::format("{:.4g}", wires->via_farads[i] * 1e15), branches);
     }
@@ -262,7 +278,7 @@ int rcx_report_layers_cmd(const char *model, const char *model_corner, const cha
     return 0;
 }
 
-int rcx_begin_model_cmd(const char *name)
+int rcx_begin_model_cmd(const char *name, const char *notes)
 {
     le::ext::ExtensionContext ctx = context();
     Buffers &buffers = ctx.data<Buffers>();
@@ -270,7 +286,7 @@ int rcx_begin_model_cmd(const char *name)
         return fail(ctx, std::format("is inside the block of model {}", buffers.model->name));
     if (!*name)
         return fail(ctx, "a model needs a name");
-    buffers.model = rcx::Model{.name = name, .layers = {}, .vias = {}, .corners = {}};
+    buffers.model = rcx::Model{.name = name, .layers = {}, .vias = {}, .corners = {}, .notes = lines_of(notes)};
     buffers.units.reset();
     buffers.in_corner = false;
     return 0;
@@ -342,6 +358,15 @@ int rcx_model_via_cmd(const char *name, const char *resistance, const char *capa
     });
 }
 
+int rcx_model_route_factors_cmd(const char *name, double resistance, double ground, double coupling)
+{
+    return add_to_model([&](rcx::Model &model, const Units &, const rcx::ModelCorner *corner) -> std::expected<void, std::string> {
+        if (corner)
+            return std::unexpected("comes in the model's block: route factors are the same at every corner");
+        return rcx::add_route_factors(model, {.name = name, .resistance = resistance, .ground_capacitance = ground, .coupling_capacitance = coupling});
+    });
+}
+
 int rcx_begin_corner_cmd(const char *name, double resistance_scale, double capacitance_scale)
 {
     const int status = add_to_model([&](rcx::Model &model, const Units &, const rcx::ModelCorner *corner) -> std::expected<void, std::string> {
@@ -387,11 +412,7 @@ int rcx_model_text_cmd(const char *name)
 int rcx_write_test_layout_cmd(const char *name, const char *directory, const char *min_layer, const char *max_layer, const char *rules)
 {
     le::ext::ExtensionContext ctx = context();
-    rcx::TestLayoutOptions options{.min_layer = min_layer, .max_layer = max_layer, .rules = {}};
-    std::istringstream lines(rules);
-    for (std::string rule; std::getline(lines, rule);)
-        options.rules.push_back(rule);
-    const auto layout = rcx::write_test_layout(ctx, name, directory, options);
+    const auto layout = rcx::write_test_layout(ctx, name, directory, {.min_layer = min_layer, .max_layer = max_layer, .rules = lines_of(rules)});
     if (!layout)
         return fail(ctx, layout.error());
     Buffers &buffers = ctx.data<Buffers>();
@@ -401,7 +422,7 @@ int rcx_write_test_layout_cmd(const char *name, const char *directory, const cha
     return 0;
 }
 
-int rcx_read_test_layout_cmd(const char *name, const char *list, const char *files, double limit)
+int rcx_read_test_layout_cmd(const char *name, const char *list, const char *files, double limit, const char *report)
 {
     le::ext::ExtensionContext ctx = context();
     // A corner's name and its file, on lines of their own.
@@ -412,9 +433,55 @@ int rcx_read_test_layout_cmd(const char *name, const char *list, const char *fil
     const auto made = rcx::read_test_layout(name, list, extractions);
     if (!made)
         return fail(ctx, made.error());
+    if (*report)
+        if (const auto written = write_file(report, [&](std::ostream &out) { out << rcx::error_report(*made, limit); }); !written)
+            return fail(ctx, written.error());
     if (const auto kept = rcx::set_model(ctx, made->model); !kept)
         return fail(ctx, "the model can't be used: " + kept.error());
     ctx.data<Buffers>().messages = describe(*made, limit);
+    return 0;
+}
+
+int rcx_write_routed_nets_cmd(const char *path, const char *corner, const char *model, const char *model_corner, const char *min_layer,
+                              const char *max_layer, const char *pair_lengths, const char *power_layers_text)
+{
+    le::ext::ExtensionContext ctx = context();
+    const auto nets = rcx::routed_nets(ctx, {.corner = corner,
+                                             .min_layer = min_layer,
+                                             .max_layer = max_layer,
+                                             .pair_lengths_um = numbers(pair_lengths),
+                                             .model = model,
+                                             .model_corner = model_corner,
+                                             .power_layers = power_layers(power_layers_text)});
+    if (!nets)
+        return fail(ctx, nets.error());
+    if (const auto written = write_file(path, [&](std::ostream &out) { rcx::write_routed_nets(*nets, out); }); !written)
+        return fail(ctx, written.error());
+    std::string text = std::format("rcx: design {}: {} with an extractor's R and C, from {}\n", nets->design, count(nets->nets.size(), "net"), count(nets->sources.size(), "file"));
+    if (nets->not_extracted > 0)
+        text += std::format("rcx: {} left out: no R and C from an extractor at that corner\n", count(nets->not_extracted, "net"));
+    if (nets->unplaced > 0)
+        text += std::format("rcx: {} left out: a cell isn't placed\n", count(nets->unplaced, "net"));
+    ctx.data<Buffers>().messages = std::move(text);
+    return 0;
+}
+
+int rcx_fit_route_factors_cmd(const char *name, const char *designs, const char *check, const char *report)
+{
+    le::ext::ExtensionContext ctx = context();
+    auto model = rcx::get_model(ctx, name);
+    if (!model)
+        return fail(ctx, model.error());
+    const auto fit = rcx::fit_route_factors(std::move(*model), lines_of(designs), lines_of(check));
+    if (!fit)
+        return fail(ctx, fit.error());
+    const std::string errors = rcx::error_report(*fit);
+    if (*report)
+        if (const auto written = write_file(report, [&](std::ostream &out) { out << errors; }); !written)
+            return fail(ctx, written.error());
+    if (const auto kept = rcx::set_model(ctx, fit->model); !kept)
+        return fail(ctx, "the model can't be used: " + kept.error());
+    ctx.data<Buffers>().messages = describe(*fit) + errors;
     return 0;
 }
 

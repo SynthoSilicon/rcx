@@ -70,8 +70,7 @@ namespace rcx
         }
 
         // Puts a model's R and C in place of the LEF's.
-        std::expected<void, std::string> use_model(Wires &wires, const std::vector<std::vector<std::string>> &cuts, const Model &model,
-                                                   const Options &options)
+        std::expected<void, std::string> use_model(Wires &wires, const Model &model, const Options &options)
         {
             const auto name = choose_corner(model, options, {});
             if (!name)
@@ -93,26 +92,33 @@ namespace rcx
                     return std::unexpected(std::format("model {} is for wires {:g} um wide on layer {}, and the LEF's are {:g} um", model.name,
                                                        layer->width_um, wire.name, wire.width_um));
                 wire.width_um = layer->width_um;
-                wire.ohms = layer->ohms;
-                wire.ground_farads = layer->ground_femtofarads * kFemtofarad;
-                wire.coupling_farads = layer->coupling_femtofarads * kFemtofarad;
+                const RouteFactors factors = route_factors_of(model, wire.name);
+                wire.ohms = layer->ohms * factors.resistance;
+                wire.ground_farads = layer->ground_femtofarads * factors.ground_capacitance * kFemtofarad;
+                wire.coupling_farads = layer->coupling_femtofarads * factors.coupling_capacitance * kFemtofarad;
                 wire.table = std::move(layer->table);
+                if (wire.table)
+                {
+                    wire.ground_factor = factors.ground_capacitance;
+                    wire.coupling_factor = factors.coupling_capacitance;
+                }
                 if (used && wire.table)
                     if (const auto checked = check_table(wires, i); !checked)
                         return std::unexpected(std::format("model {}'s table for layer {} {}", model.name, wire.name, checked.error()));
             }
-            for (std::uint32_t i = 0; i < cuts.size(); ++i)
+            for (std::uint32_t i = 0; i < wires.via_cuts.size(); ++i)
             {
                 wires.via_ohms[i] = wires.via_farads[i] = 0.0;
-                for (const std::string &name : cuts[i])
+                for (const std::string &name : wires.via_cuts[i])
                 {
                     const std::optional<ModelVia> via = via_at(model, corner, name);
                     if (!via && i < top)
                         return std::unexpected(std::format("model {} has no via {}, which wires need", model.name, name));
                     if (!via)
                         continue;
-                    wires.via_ohms[i] += via->ohms;
-                    wires.via_farads[i] += via->femtofarads * kFemtofarad;
+                    const RouteFactors factors = route_factors_of(model, name);
+                    wires.via_ohms[i] += via->ohms * factors.resistance;
+                    wires.via_farads[i] += via->femtofarads * factors.ground_capacitance * kFemtofarad;
                 }
             }
             return {};
@@ -186,11 +192,10 @@ namespace rcx
             return std::unexpected("there is no technology: read a technology LEF first");
         if (data->database_units_microns <= 0)
             return std::unexpected("the technology has no database units");
-        Wires wires{.dbu_per_um = data->database_units_microns, .layers = {}, .via_ohms = {}, .via_farads = {}, .pairs = {}};
+        Wires wires{.dbu_per_um = data->database_units_microns, .layers = {}, .via_ohms = {}, .via_farads = {}, .via_cuts = {}, .pairs = {}};
 
         double cuts = 0.0; // of the cut layers since the last routing layer
         std::vector<std::string> cut_names;
-        std::vector<std::vector<std::string>> via_cuts; // by index of via_ohms
         for (const le::LayerId id : root.get_technology_layers(technology))
         {
             const le::LayerData &layer = *root.get_layer(id);
@@ -205,7 +210,7 @@ namespace rcx
             if (!wires.layers.empty())
             {
                 wires.via_ohms.push_back(cuts);
-                via_cuts.push_back(cut_names);
+                wires.via_cuts.push_back(cut_names);
             }
             cuts = 0.0;
             cut_names.clear();
@@ -285,7 +290,7 @@ namespace rcx
             return std::unexpected(std::format("there are no two neighbouring routing layers from {} to {}, one horizontal and one vertical",
                                                wires.layers[lowest].name, wires.layers[highest].name));
         if (model)
-            if (const auto used = use_model(wires, via_cuts, *model, options); !used)
+            if (const auto used = use_model(wires, *model, options); !used)
                 return std::unexpected(used.error());
         if (const auto checked = check_power_layers(wires, options); !checked)
             return std::unexpected(checked.error());

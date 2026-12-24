@@ -165,7 +165,17 @@ namespace rcx
             fill(&Row::below, &Row::below_2);
         }
 
-        constexpr std::array kParts{&Capacitance::ground, &Capacitance::beside, &Capacitance::over, &Capacitance::under};
+        struct Part
+        {
+            double Capacitance::*femtofarads;
+            const char *to;
+        };
+        constexpr std::array kParts{Part{&Capacitance::ground, "to ground"}, Part{&Capacitance::beside, "to the wires beside it"},
+                                    Part{&Capacitance::over, "to the lines above it"}, Part{&Capacitance::under, "to the lines below it"}};
+
+        // How far below 0 a part may come out, as a share of the whole: by
+        // rounding in the SPEF, which isn't worth a word, and at most.
+        constexpr double kRounding = 0.01, kMostBelowZero = 0.05;
     }
 
     std::expected<ExtractedLayout, std::string> read_extracted(const TestList &list, const std::string &spef_path)
@@ -306,24 +316,41 @@ namespace rcx
             if (!(more > 0.0))
                 return std::unexpected(std::format("the list has no other length of {}", name));
             Extracted each{.ohms = rounded((b.ohms - a.ohms) / more)};
-            const double total = (b.femtofarads.total() - a.femtofarads.total()) / more;
-            if (!(total > 0.0))
+            for (const Part &part : kParts)
+                each.femtofarads.*part.femtofarads = rounded((b.femtofarads.*part.femtofarads - a.femtofarads.*part.femtofarads) / more);
+            if (!(each.femtofarads.total() > 0.0))
                 return std::unexpected(std::format("{} has no more capacitance than {}, which is shorter", list.wires[group.longer].net, name));
-            for (const auto part : kParts)
-            {
-                each.femtofarads.*part = rounded((b.femtofarads.*part - a.femtofarads.*part) / more);
-                // Rounding in the SPEF can leave a little less than nothing.
-                if (each.femtofarads.*part < 0.0 && each.femtofarads.*part > -0.01 * total)
-                    each.femtofarads.*part = 0.0;
-                if (each.femtofarads.*part < 0.0)
-                    return std::unexpected(std::format("{} has less capacitance than {}, which is shorter", list.wires[group.longer].net, name));
-            }
             if (!(each.ohms > 0.0))
                 return std::unexpected(std::format("{} has no more resistance than {}, which is shorter", list.wires[group.longer].net, name));
             return each;
         };
 
         ExtractedValues found;
+        // A table has nothing below 0. The whole is right even so, and stays as
+        // it is.
+        const auto raise = [&](const Group &group, Capacitance &femtofarads) -> std::expected<void, std::string> {
+            const double total = femtofarads.total();
+            for (const Part &part : kParts)
+            {
+                double &value = femtofarads.*part.femtofarads;
+                if (value >= 0.0)
+                    continue;
+                const double below = -value / total;
+                if (below > kMostBelowZero)
+                    return std::unexpected(std::format("{} has less capacitance {} than {}, which is shorter", list.wires[group.longer].net, part.to,
+                                                       list.wires[group.shorter].net));
+                value = 0.0;
+                if (below > kRounding)
+                {
+                    ++found.below_zero.count;
+                    found.below_zero.most = std::max(found.below_zero.most, below);
+                }
+            }
+            if (const double now = femtofarads.total(); now > total)
+                for (const Part &part : kParts)
+                    femtofarads.*part.femtofarads = rounded(femtofarads.*part.femtofarads * total / now);
+            return {};
+        };
         bool coupled = false;
         for (const std::string &name : layers)
         {
@@ -337,9 +364,11 @@ namespace rcx
                 const TestWire &wire = list.wires[group.shorter];
                 if (!wire.check.empty() || wire.layer != name || wire.width_um != layer.width_um)
                     continue;
-                const auto each = per_micron(group);
+                auto each = per_micron(group);
                 if (!each)
                     return std::unexpected(each.error());
+                if (const auto raised = raise(group, each->femtofarads); !raised)
+                    return std::unexpected(raised.error());
                 ohms.push_back(each->ohms);
                 layer.table->rows.push_back({.gap_um = wire.gaps_um[0],
                                              .above = wire.covers[0].value_or(0.0),
@@ -488,6 +517,8 @@ namespace rcx
                 return std::unexpected(values.error());
             made.unused_wires = values->unused_wires;
             made.errors.insert(made.errors.end(), values->errors.begin(), values->errors.end());
+            made.below_zero.count += values->below_zero.count;
+            made.below_zero.most = std::max(made.below_zero.most, values->below_zero.most);
             const auto failed = [&](const std::string &row, const std::string &error) {
                 return std::unexpected(std::format("in {}, {}: {}", extraction.spef_path, row, error));
             };
