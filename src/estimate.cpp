@@ -850,13 +850,7 @@ namespace rcx
             return {};
         }
 
-        // The current one, else the only one: reading a file or an edit makes a
-        // Technology or Layout without making it the current one.
-        le::TechnologyId technology_of(const le::ext::ReadView &view)
-        {
-            const std::vector<le::TechnologyId> all = view.root().get_technology_ids();
-            return all.size() == 1 ? all.front() : view.current_technology();
-        }
+        // As technology_of().
         le::LayoutId layout_of(const le::ext::ReadView &view)
         {
             const std::vector<le::LayoutId> all = view.root().get_layout_ids();
@@ -1081,6 +1075,12 @@ namespace rcx
                 step.fail();
             return reports;
         });
+    }
+
+    le::TechnologyId technology_of(const le::ext::ReadView &view)
+    {
+        const std::vector<le::TechnologyId> all = view.root().get_technology_ids();
+        return all.size() == 1 ? all.front() : view.current_technology();
     }
 
     std::expected<Wires, std::string> wires(le::ext::ExtensionContext &ctx, const Options &options)
