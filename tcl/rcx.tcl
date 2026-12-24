@@ -257,7 +257,12 @@ proc rcx::_comment_above {frame} {
     if {[string match "RC model *, written by rcx on *" [lindex $comment 0]]} {
         set comment [lrange $comment 1 end]
     }
-    return [join $comment "\n"]
+    # A line each, so that an empty last one counts too.
+    set lines ""
+    foreach line $comment {
+        append lines $line "\n"
+    }
+    return $lines
 }
 
 proc rcx_model {args} {
