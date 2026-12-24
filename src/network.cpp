@@ -54,8 +54,10 @@ namespace rcx
                 return spans;
             }
 
-            Network build()
+            // Adds what each layer has of the network to `parts`, if there is one.
+            Network build(std::vector<Rc> *parts = nullptr)
             {
+                parts_ = parts;
                 place_points();
                 route();
                 make_nodes();
@@ -146,6 +148,8 @@ namespace rcx
                         {
                             ohms += wires_.via_ohms[layer];
                             farads += wires_.via_farads[layer];
+                            if (parts_)
+                                (*parts_)[wires_.layers.size() + layer] += {.ohms = wires_.via_ohms[layer], .ground_farads = wires_.via_farads[layer]};
                         }
                     if (same_point && ohms <= 0.0)
                     {
@@ -184,13 +188,18 @@ namespace rcx
                     const le::Point end{from.x + (to.x - from.x) * segment / segments, from.y + (to.y - from.y) * segment / segments};
                     const std::uint32_t next = segment == segments ? node_at(wire.to, wire.layer) : add_node(end);
                     const NearbyMetal::Farads near = metal_ ? metal_->farads({.layer = wire.layer, .from = start, .to = end}) : NearbyMetal::Farads{};
+                    const Rc rc{.ohms = ohms,
+                                .ground_farads = layer.ground_farads * segment_um + near.ground * layer.ground_factor,
+                                .coupling_farads = layer.coupling_farads * segment_um + near.coupling * layer.coupling_factor};
                     start = end;
-                    add_resistor(last, next, ohms);
+                    add_resistor(last, next, rc.ohms);
                     for (const std::uint32_t node : {last, next})
                     {
-                        loads_[node].ground += (layer.ground_farads * segment_um + near.ground) / 2.0;
-                        loads_[node].coupling += (layer.coupling_farads * segment_um + near.coupling) / 2.0;
+                        loads_[node].ground += rc.ground_farads / 2.0;
+                        loads_[node].coupling += rc.coupling_farads / 2.0;
                     }
+                    if (parts_)
+                        (*parts_)[wire.layer] += rc;
                     last = next;
                 }
             }
@@ -213,6 +222,7 @@ namespace rcx
             const Wires &wires_;
             double max_segment_;
             const NearbyMetal *metal_;
+            std::vector<Rc> *parts_ = nullptr;
             Network out_;
             std::vector<le::Point> points_;
             std::vector<std::uint32_t> terminal_points_;
@@ -226,6 +236,13 @@ namespace rcx
     Network build_network(std::span<const Terminal> terminals, const Wires &wires, double max_segment_um, const NearbyMetal *metal)
     {
         return Builder(terminals, wires, max_segment_um, metal).build();
+    }
+
+    std::vector<Rc> network_parts(std::span<const Terminal> terminals, const Wires &wires, double max_segment_um, const NearbyMetal *metal, std::int64_t &length)
+    {
+        std::vector<Rc> parts(wires.layers.size() + wires.via_ohms.size());
+        length = Builder(terminals, wires, max_segment_um, metal).build(&parts).length;
+        return parts;
     }
 
     std::vector<Span> wire_spans(std::span<const Terminal> terminals, const Wires &wires)

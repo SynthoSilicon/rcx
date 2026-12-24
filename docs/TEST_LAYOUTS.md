@@ -54,8 +54,8 @@ SPEF, and doesn't change the database.
 ```
 
 The date is the file's own, and the last number is the start of what `sha256sum`
-prints for it. They are comments: a model that is read from a file and written
-again no longer has them.
+prints for it. These lines stay with the model when the file is read and written
+again.
 
 It also prints how far the model is from the wires that [check](#the-checks)
 what its tables leave out, for each layer, at the corner where it's furthest off.
@@ -78,6 +78,11 @@ gap                      -1.5      -0.1      +0.3      +0.6      +0.0      +0.4 
 Each is for one kind of wire, chosen to show one effect, so none of them is the
 error of a whole design. `resistance` is for the wires of the tables: how far the
 layer's resistance, their average, is from the one that differs most.
+
+`-report errors.txt` writes the same to a file, at each corner, with nothing in it
+to tell the process by: layers and corners have numbers, in the order of the
+list and of `-spef`, and there are no R, C or widths. The next step is to
+compare estimates with finished designs: [ROUTE_FACTORS.md](ROUTE_FACTORS.md).
 
 It's an error if a measured net isn't in the SPEF, has no resistance from pin to
 pin or is reduced, or if no wire has any coupling. Wires of a rule's width are

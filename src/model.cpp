@@ -1,5 +1,7 @@
 #include "rcx/model.hpp"
 
+#include "source_file.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <format>
@@ -136,6 +138,27 @@ namespace rcx
         return checked;
     }
 
+    std::expected<void, std::string> add_route_factors(Model &model, RouteFactors factors)
+    {
+        const bool via = find(model.vias, factors.name) != nullptr;
+        if (!via && !find(model.layers, factors.name))
+            return std::unexpected(std::format("the model has no layer or via {}: give it first", factors.name));
+        if (find(model.route_factors, factors.name))
+            return std::unexpected(std::format("the model has route factors for {} already", factors.name));
+        if (via && factors.coupling_capacitance != 1.0)
+            return std::unexpected("a via has no coupling capacitance: all of it is to ground");
+        return check_value("its resistance factor", factors.resistance)
+            .and_then([&] { return check_value("its ground capacitance factor", factors.ground_capacitance, true); })
+            .and_then([&] { return check_value("its coupling capacitance factor", factors.coupling_capacitance, true); })
+            .transform([&] { model.route_factors.push_back(std::move(factors)); });
+    }
+
+    RouteFactors route_factors_of(const Model &model, const std::string &name)
+    {
+        const RouteFactors *found = find(model.route_factors, name);
+        return found ? *found : RouteFactors{.name = name};
+    }
+
     std::expected<void, std::string> add_layer(const Model &model, ModelCorner &corner, ModelLayer layer)
     {
         const ModelLayer *known = find(model.layers, layer.name);
@@ -196,6 +219,9 @@ namespace rcx
         for (ModelVia &via : model.vias)
             if (const auto added = add_via(checked, std::move(via)); !added)
                 return added;
+        for (RouteFactors &factors : model.route_factors)
+            if (const auto added = add_route_factors(checked, std::move(factors)); !added)
+                return added;
         for (ModelCorner &corner : model.corners)
             if (const auto added = add_corner(checked, std::move(corner)); !added)
                 return added;
@@ -217,6 +243,17 @@ namespace rcx
                 known += (known.empty() ? "" : ", ") + other;
             return std::unexpected(std::format("there is no model {}: {}", name, known.empty() ? "source a model file first" : "there is " + known));
         });
+    }
+
+    std::string checksum(const Model &model, const std::string &corner)
+    {
+        const ModelCorner *at = find(model.corners, corner);
+        Model there{.name = "", .layers = {}, .vias = {}, .corners = {}};
+        for (const ModelLayer &layer : model.layers)
+            there.layers.push_back(*layer_at(model, at, layer.name));
+        for (const ModelVia &via : model.vias)
+            there.vias.push_back(*via_at(model, at, via.name));
+        return sha256(to_tcl(there)).substr(0, 16);
     }
 
     std::string to_tcl(const Model &model)
@@ -247,6 +284,13 @@ namespace rcx
                 text += std::format("{}rcx_via {} -resistance {} -capacitance {}\n", indent, word(via.name), via.ohms, via.femtofarads);
         };
         add_rows(model, "    ");
+        for (const RouteFactors &factors : model.route_factors)
+        {
+            text += std::format("    rcx_route_factors {} -resistance {} -ground_capacitance {}", word(factors.name), factors.resistance, factors.ground_capacitance);
+            if (find(model.layers, factors.name))
+                text += std::format(" -coupling_capacitance {}", factors.coupling_capacitance);
+            text += "\n";
+        }
         for (const ModelCorner &corner : model.corners)
         {
             text += std::format("    rcx_corner {} -resistance_scale {} -capacitance_scale {}", word(corner.name), corner.resistance_scale,

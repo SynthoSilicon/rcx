@@ -220,7 +220,8 @@ RC corners and parasitics aren't saved by `write_db`, nor are models. After
 - What is near a wire, unless a model has a table for its layer: otherwise the
   layer's capacitance is one number for all surroundings.
 - Metal fill.
-- Congestion: a router may detour or use other layers.
+- Congestion: a router may detour or use other layers. A model's
+  [route factors](ROUTE_FACTORS.md) make up for this on average.
 - Wider wires and spacing rules on chosen nets.
 - Power and ground nets, and nets with one pin.
 - Nets with an unplaced cell: they get no RC, and the command says how many.

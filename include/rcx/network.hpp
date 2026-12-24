@@ -46,6 +46,25 @@ namespace rcx
     /// `metal` is needed for the wires on layers with a table.
     Network build_network(std::span<const Terminal> terminals, const Wires &wires, double max_segment_um, const NearbyMetal *metal = nullptr);
 
+    struct Rc
+    {
+        double ohms = 0.0, ground_farads = 0.0, coupling_farads = 0.0;
+
+        Rc &operator+=(const Rc &other)
+        {
+            ohms += other.ohms;
+            ground_farads += other.ground_farads;
+            coupling_farads += other.coupling_farads;
+            return *this;
+        }
+        friend bool operator==(const Rc &, const Rc &) = default;
+    };
+
+    /// @brief How much of that network's R and C each layer's wires have, by index
+    /// of Wires::layers, and then the vias, by index of Wires::via_ohms. Gives the
+    /// length of its wires too, in dbu.
+    std::vector<Rc> network_parts(std::span<const Terminal> terminals, const Wires &wires, double max_segment_um, const NearbyMetal *metal, std::int64_t &length);
+
     /// @brief The wires of that network.
     std::vector<Span> wire_spans(std::span<const Terminal> terminals, const Wires &wires);
 }

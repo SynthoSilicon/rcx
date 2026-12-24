@@ -4,6 +4,8 @@
 #include "rcx/network.hpp"
 #include "rcx/placed_pins.hpp"
 
+#include "net_parts.hpp"
+
 #include <le/parasitics.hpp>
 
 #include <oneapi/tbb/blocked_range.h>
@@ -386,6 +388,41 @@ namespace rcx
                 plan_.sequence = saved.sequence;
                 decide(changes.nets);
                 return std::move(plan_);
+            }
+
+            // What each net gets from each layer, for an estimate that has nothing
+            // saved and is never written.
+            std::expected<DesignParts, std::string> parts()
+            {
+                std::expected<Wires, std::string> wires = read_wires(root_, technology_, estimate_.options, model_);
+                if (!wires)
+                    return std::unexpected(wires.error());
+                if (const auto started = start_again(std::move(*wires)); !started)
+                    return std::unexpected(started.error());
+                const Estimate::Saved &saved = *estimate_.saved;
+                const NearbyMetal *metal = saved.metal ? &*saved.metal : nullptr;
+                std::vector<Wanted::Kind> kinds(flat_.nets().size());
+                std::vector<NetParts> all(kinds.size());
+                in_parallel(all.size(), [&](std::size_t i) {
+                    const Index net = Index(i);
+                    const Members found = members_of(root_, flat_, *saved.pins, net);
+                    kinds[i] = found.kind;
+                    if (found.kind != Wanted::Kind::NETWORK)
+                        return;
+                    all[i].net = flat_.net_occurrence(net);
+                    all[i].parts = network_parts(found.terminals, saved.wires, estimate_.options.max_segment_um, metal, all[i].length);
+                    const le::NetParasiticsData *have = root_.get_net_parasitics(saved.networks[i]);
+                    if (have && have->source != kSource)
+                        all[i].other = saved.networks[i];
+                });
+                DesignParts found{.name = root_.get_design(estimate_.design)->name, .wires = saved.wires, .nets = {}, .unplaced = std::size_t(std::ranges::count(kinds, Wanted::Kind::UNPLACED)), .supplies = {}};
+                for (const auto &[id, net] : saved.network_nets)
+                    if (flat_.nets()[net].supply)
+                        found.supplies.push_back(id);
+                for (std::size_t i = 0; i < all.size(); ++i)
+                    if (kinds[i] == Wanted::Kind::NETWORK)
+                        found.nets.push_back(std::move(all[i]));
+                return found;
             }
 
         private:
@@ -857,6 +894,14 @@ namespace rcx
             return all.size() == 1 ? all.front() : view.current_layout();
         }
 
+        std::expected<le::DesignId, std::string> design_of(const le::ext::ReadView &view)
+        {
+            if (const le::LayoutData *layout = view.root().get_layout(layout_of(view)))
+                return layout->design;
+            return std::unexpected(view.root().get_layout_ids().empty() ? "there is no layout: read a placed DEF first"
+                                                                        : "there are several layouts and none is current: use current_layout");
+        }
+
         void see(const le::Root &root, Estimate &estimate)
         {
             estimate.seen = root.change_log().end_sequence();
@@ -994,11 +1039,10 @@ namespace rcx
                 const le::Root &root = view.root();
                 if (!design.valid())
                 {
-                    const le::LayoutData *layout = root.get_layout(layout_of(view));
-                    if (!layout)
-                        return std::unexpected(root.get_layout_ids().empty() ? "there is no layout: read a placed DEF first"
-                                                                             : "there are several layouts and none is current: use current_layout");
-                    estimate.design = layout->design;
+                    const auto found = design_of(view);
+                    if (!found)
+                        return std::unexpected(found.error());
+                    estimate.design = *found;
                 }
                 if (!root.get_layout(root.get_design_layout(estimate.design)))
                     return std::unexpected("the design has no layout: read a placed DEF first");
@@ -1075,6 +1119,19 @@ namespace rcx
                 step.fail();
             return reports;
         });
+    }
+
+    std::expected<DesignParts, std::string> design_parts(const le::ext::ReadView &view, const Options &options, le::RcCornerId corner,
+                                                         const std::optional<Model> &model)
+    {
+        const auto design = design_of(view);
+        if (!design)
+            return std::unexpected(design.error());
+        const auto flat = view.connectivity(*design);
+        if (!flat)
+            return std::unexpected(flat.error());
+        Estimate estimate{.options = options, .design = *design, .corner = corner, .design_name = {}, .corner_name = {}, .saved = std::nullopt};
+        return Planner(view, estimate, *flat, technology_of(view), model).parts();
     }
 
     le::TechnologyId technology_of(const le::ext::ReadView &view)

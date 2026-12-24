@@ -108,7 +108,7 @@ expect "source" [get_properties [network n1] .source] rcx
 
 # Models.
 delete_rc_corner [get_rc_corners]
-foreach command {{rcx_units -length um -resistance ohm -capacitance fF} {rcx_layer M1 -width 1 -resistance 1 -ground_capacitance 1 -coupling_capacitance 0} {rcx_via V1 -resistance 1} {rcx_corner c} {rcx_corner c {}}} {
+foreach command {{rcx_units -length um -resistance ohm -capacitance fF} {rcx_layer M1 -width 1 -resistance 1 -ground_capacitance 1 -coupling_capacitance 0} {rcx_via V1 -resistance 1} {rcx_route_factors M1 -resistance 2} {rcx_corner c} {rcx_corner c {}}} {
     expect_error "$command outside a block" "*[lindex $command 0]*: only works in an rcx_model block" $command
 }
 expect_error "no block" "rcx_model: takes a name and a block*" {rcx_model m}
@@ -369,6 +369,139 @@ vwait background
 expect "from the event loop" $background "rcx_model n: line 2 of the block: rcx_via V1: needs -resistance"
 file delete $path
 
+# Where a model is from stays with it: the comment right above it in its file.
+proc text_of {path} {
+    set file [open $path]
+    set text [read $file]
+    close $file
+    return $text
+}
+proc write_text {path text} {
+    set file [open $path w]
+    puts -nonewline $file $text
+    close $file
+}
+# What rcx_write_model writes of a model, but for its first line.
+proc written {name path} {
+    rcx_write_model $name $path
+    set text [text_of $path]
+    file delete $path
+    expect "the first line" [regsub {^# RC model (.*), written by rcx on \d{4}-\d\d-\d\d at \d\d:\d\d\n.*} $text {\1}] $name
+    return [string range $text [string first "\n" $text]+1 end]
+}
+set block "rcx_model noted {
+    rcx_units -length um -resistance ohm -capacitance fF
+    rcx_layer M1 -width 0.1 -resistance 2 -ground_capacitance 0.1 -coupling_capacitance 0
+    rcx_layer M2 -width 0.1 -resistance 2 -ground_capacitance 0.1 -coupling_capacitance 0
+    rcx_via V1 -resistance 5 -capacitance 0
+}
+"
+foreach {what above kept} {
+    "nothing" "" ""
+    "a comment" "# From a file\n#   and\n#another\n#\n" "# From a file\n#   and\n# another\n# \n\n"
+    "lines between" "# Not this\n\nset x 1\n# This\n\n\n" "# This\n\n"
+    "its own first line" "# RC model old, written by rcx on 2026-01-01 at 10:00\n# This\n" "# This\n\n"
+    "only that" "# RC model old, written by rcx on 2026-01-01 at 10:00\n" ""
+} {
+    write_text $path $above$block
+    source $path
+    expect "the comment: $what" [written noted $path] $kept$block
+}
+rcx_model noted {
+    # A comment in the block, or above it in a script like this one, but not where the command isn't in a file.
+    rcx_units -length um -resistance ohm -capacitance fF
+    foreach layer {M1 M2} { rcx_layer $layer -width 0.1 -resistance 2 -ground_capacitance 0.1 -coupling_capacitance 0 }
+    rcx_via V1 -resistance 5
+}
+expect "none" [written noted $path] $block
+eval "# From a string\n$block"
+expect "none" [written noted $path] $block
+
+# Route factors.
+delete_rc_corner [get_rc_corners]
+proc make_factors {also} {
+    rcx_model made "
+        rcx_units -length um -resistance ohm -capacitance fF
+        foreach layer {M1 M2 M3 M4} { rcx_layer \$layer -width 0.1 -resistance 2 -ground_capacitance 0.1 -coupling_capacitance 0.05 }
+        foreach cut {V1 V2 V3} { rcx_via \$cut -resistance 5 -capacitance 0.01 }
+        $also"
+}
+foreach {pattern factors} {
+    "rcx_route_factors: needs the layer or via's name first" {rcx_route_factors}
+    "rcx_route_factors M9: the model has no layer or via M9: give it first" {rcx_route_factors M9 -resistance 2}
+    "rcx_route_factors M3: -resistance takes a number, got \"x\"" {rcx_route_factors M3 -resistance x}
+    "rcx_route_factors M3: its resistance factor must be *" {rcx_route_factors M3 -resistance 0}
+    "rcx_route_factors M3: unknown option -x" {rcx_route_factors M3 -x 0}
+    "rcx_route_factors M3: the model has route factors for M3 already" {rcx_route_factors M3; rcx_route_factors M3}
+    "rcx_route_factors V1: a via has no coupling capacitance*" {rcx_route_factors V1 -coupling_capacitance 2}
+    "rcx_corner c: line 1 of the block: rcx_route_factors M3: comes in the model's block*" {rcx_corner c {rcx_route_factors M3}}
+} {
+    expect_error $factors "rcx_model made: *$pattern" {make_factors $factors}
+}
+make_factors {}
+rcx_estimate -rc_corner own -model made
+set ohms [total .res_ohms n1 own]
+set ground [total .cap_farads n1 own]
+set coupling [total .cc_farads n1 own]
+# n1 is 11 um on M3, with two each of V1 and V2.
+expect_near "R" $ohms [expr {2 * 11 + 4 * 5}]
+make_factors {rcx_route_factors layer:M3 -resistance 1.5 -ground_capacitance 0.5 -coupling_capacitance 3; rcx_route_factors V2 -resistance 2}
+rcx_update
+expect_near "R with factors" [total .res_ohms n1 own] [expr {1.5 * 2 * 11 + 2 * 5 + 2 * 2 * 5}]
+expect_near "ground with factors" [total .cap_farads n1 own] [expr {1e-3 * (0.5 * 0.1 * 11 + 4 * 0.01)}]
+expect_near "coupling with factors" [total .cc_farads n1 own] [expr {1e-3 * 3 * 0.05 * 11}]
+rcx_report_layers -model made
+
+# Fitted to a finished design. This one's SPEF is its estimate without factors,
+# with more R and less C.
+make_factors {}
+rcx_update
+set folder [file rootname $path]_routed
+file mkdir $folder
+write_spef -rc_corner rc_corner:own $folder/tiny.spef
+expect_error "no file" "rcx_write_routed_nets: takes a file, then options*" {rcx_write_routed_nets}
+expect_error "no file" "rcx_write_routed_nets: takes a file, then options*" {rcx_write_routed_nets -model made}
+expect_error "no model" "rcx_write_routed_nets: needs -model" {rcx_write_routed_nets $folder/tiny.nets}
+expect_error "no SPEF" "rcx_write_routed_nets: no net has an extractor's R and C at RC corner own*" {rcx_write_routed_nets $folder/tiny.nets -model made}
+read_spef -rc_corner typ -scale_res 1.3 -scale_cap 0.8 $folder/tiny.spef
+expect_error "which corner" "rcx_write_routed_nets: there are several RC corners*" {rcx_write_routed_nets $folder/tiny.nets -model made}
+expect_error "no folder" "rcx_write_routed_nets: can't write $folder/none/tiny.nets" {rcx_write_routed_nets $folder/none/tiny.nets -model made -rc_corner typ}
+expect "the file" [rcx_write_routed_nets $folder/tiny.nets -model made -rc_corner rc_corner:typ] $folder/tiny.nets
+file copy $folder/tiny.nets $folder/again.nets
+expect_error "no designs" "rcx_fit_route_factors: needs -designs*" {rcx_fit_route_factors made}
+expect_error "no name" "rcx_fit_route_factors: takes a model's name*" {rcx_fit_route_factors -designs $folder/tiny.nets}
+expect_error "no such model" "rcx_fit_route_factors: there is no model none*" {rcx_fit_route_factors none -designs $folder/tiny.nets}
+expect_error "no such file" "rcx_fit_route_factors: can't read $folder/none.nets" {rcx_fit_route_factors made -designs $folder/none.nets}
+expect_error "no folder" "rcx_fit_route_factors: can't write $folder/none/report.txt" {rcx_fit_route_factors made -designs $folder/tiny.nets -report $folder/none/report.txt}
+expect "no factors yet" [rcx_update] 0
+expect "the model" [rcx_fit_route_factors made -designs $folder/tiny.nets -check $folder/again.nets -report $folder/report.txt] made
+expect "every net" [rcx_update] 3
+expect "R is fitted" [expr {abs([total .res_ohms n1 own] / $ohms - 1.3) < 0.02}] 1
+expect "ground is fitted" [expr {abs([total .cap_farads n1 own] / $ground - 0.8) < 0.02}] 1
+set text [written made $path]
+foreach pattern [list "# Route factors, from finished designs:\n#   tiny  $folder/tiny.spef  *sha256 *\n# Kept out of the fits, for checking:\n#   tiny  *\n\nrcx_model made *" \
+    "*\n    rcx_route_factors M3 -resistance 1.* -ground_capacitance 0.* -coupling_capacitance *\n    rcx_route_factors V1 -resistance *"] {
+    expect "the file: $pattern" [string match $pattern $text] 1
+}
+# What is printed ends with the report, which has none of the names above it.
+expect "fitted" [rcx_fit_route_factors_cmd made $folder/tiny.nets $folder/again.nets ""] 0
+set report [text_of $folder/report.txt]
+expect "the report is printed too" [string range [rcx_last_messages_cmd] end-[string length $report]+1 end] $report
+foreach pattern {"rcx: route factors of model made\n*\nM3  *" "*rcx: below, layer 1 is M2, layer 2 is M3\n*" "*rcx: design 2 is tiny, from *again.nets\n\nrcx error report*"} {
+    expect "printed: $pattern" [string match $pattern [rcx_last_messages_cmd]] 1
+}
+foreach name [list tiny M3 V1 made typ [pid]] {
+    expect "$name in the report" [string first $name $report] -1
+}
+# The model has changed since.
+rcx_model made {
+    rcx_units -length um -resistance ohm -capacitance fF
+    foreach layer {M1 M2 M3 M4} { rcx_layer $layer -width 0.1 -resistance 2.5 -ground_capacitance 0.1 -coupling_capacitance 0.05 }
+    foreach cut {V1 V2 V3} { rcx_via $cut -resistance 5 -capacitance 0.01 }
+}
+expect_error "other values" "rcx_fit_route_factors: $folder/tiny.nets was written with other values than model made has now*" {rcx_fit_route_factors made -designs $folder/tiny.nets}
+file delete -force $folder
+
 # Test layouts. The LEF has no vias, which they need.
 set folder [file rootname $path]_layouts
 expect_error "no vias" "rcx_write_test_layout: there is no via between layers M1 and M2 to draw*" {rcx_write_test_layout tiles -directory $folder}
@@ -479,7 +612,7 @@ set file [open $folder/one.tiles]
 extract $folder/one.spef [split [read $file] "\n"] 1.0 1.0
 close $file
 expect_error "one layer" "rcx_read_test_layout: the model can't be used: it has fewer than two layers" {rcx_read_test_layout one $folder/one.tiles -spef $folder/one.spef}
-expect "read" [rcx_read_test_layout_cmd read $list "typ\n$typ\nslow\n$slow" 0.02] 0
+expect "read" [rcx_read_test_layout_cmd read $list "typ\n$typ\nslow\n$slow" 0.02 ""] 0
 foreach pattern {
     "rcx: model read: 2 layers and 1 cut layer at 2 corners, from *"
     "*\nrcx: * wires of rules' widths left out: *"
@@ -488,8 +621,15 @@ foreach pattern {
 } {
     expect "the checks: $pattern" [string match $pattern [rcx_last_messages_cmd]] 1
 }
-expect "read" [rcx_read_test_layout_cmd read $list "\n$typ" 0.02] 0
+expect "read" [rcx_read_test_layout_cmd read $list "\n$typ" 0.02 ""] 0
 expect "nothing to mark" [string first * [rcx_last_messages_cmd]] -1
+expect_error "no folder" "rcx_read_test_layout: can't write $folder/none/report.txt" {rcx_read_test_layout read $list -spef $typ -report $folder/none/report.txt}
+rcx_read_test_layout read $list -spef [list typ $typ slow $slow] -limit 3 -report $folder/report.txt
+set report [text_of $folder/report.txt]
+expect "both corners" [string match "rcx error report*\nCorner 1\n * layer 1 * layer 2 \n*\nlength * -1.0 *\nCorner 2\n*\nlength * -9.1\\**\n\\* are more than 3% off*" $report] 1
+foreach name {M1 typ slow read tiles} {
+    expect "$name in the report" [string first $name $report] -1
+}
 rcx_read_test_layout read $list -spef [list typ $typ slow $slow] -limit 20
 rcx_write_model read $path
 set file [open $path]
@@ -501,15 +641,13 @@ foreach pattern [list "# RC model read, written by rcx on 2*\n# Layers and vias,
 }
 source $path
 rcx_write_model read $path
-set file [open $path]
-set again [read $file]
-close $file
+set again [text_of $path]
 file delete $path
-# All but the comments, which go when a file is read.
-expect "the same values" [string range $again [string first rcx_model $again] end] [string range $text [string first "rcx_model read" $text] end]
+# But for the time in its first line, which is when it was written.
+expect "the same file" [string range $again [string first "\n" $again] end] [string range $text [string first "\n" $text] end]
 file delete -force $folder
 
-foreach command {rcx_estimate rcx_update rcx_report_layers rcx_model rcx_units rcx_layer rcx_via rcx_corner rcx_write_model rcx_write_test_layout rcx_read_test_layout} {
+foreach command {rcx_estimate rcx_update rcx_report_layers rcx_model rcx_units rcx_layer rcx_via rcx_route_factors rcx_corner rcx_write_model rcx_write_test_layout rcx_read_test_layout rcx_write_routed_nets rcx_fit_route_factors} {
     if {![string match "$command *" [$command -help]]} {
         error "$command -help: [$command -help]"
     }

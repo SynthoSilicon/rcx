@@ -30,7 +30,8 @@ rcx_estimate -rc_corner cworst -model n45    ;# uses the model's corner cworst
 rcx_report_layers -model n45 -model_corner typ
 ```
 
-[A test layout](TEST_LAYOUTS.md) gives a whole model, from an extractor's SPEF.
+[A test layout](TEST_LAYOUTS.md) gives a whole model, from an extractor's SPEF,
+and finished designs give its [route factors](ROUTE_FACTORS.md).
 `rcx_write_model` writes any model as such a file.
 
 ## The commands
@@ -47,6 +48,8 @@ rcx_report_layers -model n45 -model_corner typ
   - `-coupling_capacitance`: to other signals' wires, all together.
 - **`rcx_via`** gives the R and C of one via, by its cut layer. A via's
   capacitance is to ground, on top of the wires', and is 0 if left out.
+- **`rcx_route_factors`** gives what a layer's estimates are multiplied by:
+  [below](#route-factors).
 - **`rcx_corner`** says how R and C differ at a corner. A model with no corner
   has a single one that changes nothing.
 
@@ -65,6 +68,24 @@ In the example, metal3 has the three values given at `cworst` and via2 has 6.0
 ohm, while via2's capacitance is 0.014 x 1.12 fF and metal2's resistance
 3.56 x 1.08 ohm. The layers and vias named must be in the model already, above
 the corner.
+
+## Route factors
+
+The values above are for a wire whose place is known, and an estimate only
+guesses where a router will put it. After the layers and vias, factors make up
+for what the router adds on average:
+
+```tcl
+    rcx_route_factors metal3 -resistance 1.06 -ground_capacitance 0.98 -coupling_capacitance 0.93
+    rcx_route_factors via2 -resistance 1.31 -ground_capacitance 1.12
+```
+
+`rcx_estimate` multiplies the R and C of the layer's wires, or of the cut layer's
+vias, by them, whichever way the layer's C is given and at every corner. One that
+is left out is 1. A cut layer has no coupling. `rcx_report_layers` prints R and C
+with the factors in them, and those for a table in a column of their own.
+`rcx_fit_route_factors` finds them from finished designs:
+[ROUTE_FACTORS.md](ROUTE_FACTORS.md).
 
 ## Names and Tcl
 
@@ -150,7 +171,8 @@ factor.
 ## What is checked
 
 Each value must be a number above 0, or 0 for a via's capacitance and a part of a
-layer's, and each name given once, in the model and in each corner. A layer's
+layer's, and each name given once, in the model and in each corner. The same goes for route
+factors, where 0 is only for a capacitance. A layer's
 capacitance below 0.001 or above 10 fF per micron, all of it together, is
 refused, as its unit must be wrong. A width in a corner's block must be the
 model's. A table must have every row once, with no capacitance to what isn't
@@ -198,7 +220,9 @@ Models last as long as the session. `write_db` doesn't save them, and undo
 doesn't change them.
 
 `rcx_write_model n45 n45.tcl` writes one as a file that makes it again, to the
-last digit.
+last digit. The comment right above `rcx_model` in a file stays with the model,
+and is written too: that is where the SPEF files that a model was made from are
+listed. Comments elsewhere aren't kept.
 
 ## In C++
 

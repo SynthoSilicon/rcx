@@ -433,6 +433,124 @@ TEST(Model, AnUpdateFollowsEachValue)
     EXPECT_EQ(pair.update(options).nets, 0u);
 }
 
+// And its route factors, which are in `wires` too.
+
+TEST(Model, AnUpdateFollowsEachRouteFactor)
+{
+    Pair pair;
+    const Options options{.model = "m", .model_corner = "max"};
+    ok(estimate(pair.ctx, options));
+    Model model = make_model();
+    model.route_factors = {{.name = "M3"}, {.name = "V2"}};
+    pair.set(model);
+    EXPECT_EQ(pair.update(options).nets, 0u); // all of them 1
+    // M3 has 9 um, and there are two of V1 and V2.
+    const auto expect_change = [&](double ohms, double ground, double coupling) {
+        pair.set(model);
+        const Report report = pair.update(options);
+        EXPECT_TRUE(report.full);
+        EXPECT_EQ(report.updated, 1u);
+        EXPECT_NEAR(pair.ohms(), 1.5 * ohms, 1e-9);
+        EXPECT_NEAR(pair.ground(), 1.25 * ground, 1e-9);
+        EXPECT_NEAR(pair.coupling(), 1.25 * coupling, 1e-9);
+    };
+    model.route_factors[0].resistance = 2.0;
+    expect_change(8.0 + 18.0, 0.2 + 1.08, 0.9);
+    model.route_factors[0].ground_capacitance = 0.5;
+    expect_change(8.0 + 18.0, 0.2 + 0.54, 0.9);
+    model.route_factors[0].coupling_capacitance = 3.0;
+    expect_change(8.0 + 18.0, 0.2 + 0.54, 2.7);
+    model.route_factors[1].resistance = 3.0;
+    expect_change(4.0 + 12.0 + 18.0, 0.2 + 0.54, 2.7);
+    model.route_factors[1].ground_capacitance = 0.0;
+    expect_change(4.0 + 12.0 + 18.0, 0.1 + 0.54, 2.7);
+    // Those of a layer that the net isn't on change nothing in it.
+    model.route_factors.push_back({.name = "M5", .resistance = 2.0});
+    pair.set(model);
+    EXPECT_EQ(pair.update(options).updated, 0u);
+    model.route_factors.clear();
+    expect_change(8.0 + 9.0, 0.2 + 1.08, 0.9);
+}
+
+TEST(Model, AnUpdateFollowsEachRouteFactorOfATable)
+{
+    Pair pair;
+    pair.add("c", pair.inv, {0, 200});
+    pair.add("d", pair.inv, {10000, 200});
+    pair.connect("beside", {"c/Y", "d/A"});
+    pair.die({{0, 0}, {20000, 20000}});
+    Model model = dense_model("m");
+    pair.set(model);
+    const Options options{.model = "m"};
+    ok(estimate(pair.ctx, options));
+    const double ground = pair.ground(), coupling = pair.coupling();
+    EXPECT_GT(coupling, 0.01);
+    model.route_factors = {{.name = "M3", .ground_capacitance = 0.5}};
+    pair.set(model);
+    EXPECT_EQ(pair.update(options).updated, 2u);
+    EXPECT_NEAR(pair.ground(), 0.5 * ground, 1e-9);
+    EXPECT_NEAR(pair.coupling(), coupling, 1e-9);
+    model.route_factors[0].coupling_capacitance = 1.5;
+    pair.set(model);
+    EXPECT_EQ(pair.update(options).updated, 2u);
+    EXPECT_NEAR(pair.ground(), 0.5 * ground, 1e-9);
+    EXPECT_NEAR(pair.coupling(), 1.5 * coupling, 1e-9);
+}
+
+TEST(Model, RefusesWrongRouteFactors)
+{
+    Model model = make_model();
+    expect_error(add_route_factors(model, {.name = "M9"}), "the model has no layer or via M9");
+    expect_error(add_route_factors(model, {.name = "M1", .resistance = 0.0}), "its resistance factor must be");
+    expect_error(add_route_factors(model, {.name = "M1", .ground_capacitance = -0.1}), "its ground capacitance factor must be");
+    expect_error(add_route_factors(model, {.name = "M1", .coupling_capacitance = std::numeric_limits<double>::infinity()}), "its coupling capacitance factor must be");
+    expect_error(add_route_factors(model, {.name = "V1", .coupling_capacitance = 1.1}), "a via has no coupling capacitance");
+    EXPECT_TRUE(model.route_factors.empty());
+    ok(add_route_factors(model, {.name = "M1", .ground_capacitance = 0.0, .coupling_capacitance = 0.0}));
+    expect_error(add_route_factors(model, {.name = "M1"}), "has route factors for M1 already");
+    ok(add_route_factors(model, {.name = "V1", .resistance = 2.0}));
+    EXPECT_EQ(route_factors_of(model, "V1").resistance, 2.0);
+    EXPECT_EQ(route_factors_of(model, "V2"), (RouteFactors{.name = "V2"}));
+    // A model with a wrong one isn't kept.
+    Chip chip;
+    ok(set_model(chip.ctx, model));
+    EXPECT_EQ(ok(get_model(chip.ctx, "m")), model);
+    model.route_factors.push_back({.name = "M2", .resistance = -1.0});
+    expect_error(set_model(chip.ctx, model), "its resistance factor must be");
+}
+
+TEST(Model, ItsChecksumIsOfItsValuesAtACorner)
+{
+    const Model model = make_model();
+    const std::string sum = checksum(model, "typ");
+    Model other = model;
+    other.name = "x";
+    other.notes = {"from a file"};
+    other.route_factors = {{.name = "M1", .resistance = 2.0}};
+    other.corners[1].resistance_scale = 3.0;
+    EXPECT_EQ(checksum(other, "typ"), sum);
+    EXPECT_NE(checksum(other, "max"), checksum(model, "max"));
+    const auto expect_another = [&](auto change) {
+        Model changed = model;
+        change(changed);
+        EXPECT_NE(checksum(changed, "typ"), sum);
+    };
+    expect_another([](Model &m) { m.layers[4].width_um = 0.11; });
+    expect_another([](Model &m) { m.layers[4].ohms *= 1.0 + 1e-15; });
+    expect_another([](Model &m) { m.layers[4].ground_femtofarads = 0.13; });
+    expect_another([](Model &m) { m.layers[4].coupling_femtofarads = 0.13; });
+    expect_another([](Model &m) { m.layers[4].table = table_of({}, 0.1); });
+    expect_another([](Model &m) { m.vias[2].ohms = 0.13; });
+    expect_another([](Model &m) { m.vias[2].femtofarads = 0.13; });
+    expect_another([](Model &m) { m.corners[0].resistance_scale = 1.1; });
+    expect_another([](Model &m) { m.corners[0].vias = {m.vias[0]}, m.corners[0].vias[0].ohms = 9.0; });
+    Model table = model;
+    table.layers[4].table = table_of({}, 0.1);
+    const std::string with_table = checksum(table, "typ");
+    scale(*table.layers[4].table, &Capacitance::over, 1.01);
+    EXPECT_NE(checksum(table, "typ"), with_table);
+}
+
 TEST(Model, AnUpdateKeepsItsCornerWhenTheRcCornerIsRenamed)
 {
     Pair pair;
@@ -532,10 +650,14 @@ TEST(Model, WritesWhatMakesItAgain)
     ok(add_corner(model, {.name = "a b"}));
     ok(add_corner(model, {.name = "own", .resistance_scale = 1.1, .layers = model.layers, .vias = model.vias}));
     model.corners[1].layers[0].ohms = 0.5;
+    ok(add_route_factors(model, {.name = "M{1", .resistance = 1.0 / 3.0, .ground_capacitance = 0.0, .coupling_capacitance = 1.25}));
+    ok(add_route_factors(model, {.name = "V;1", .resistance = 1.5}));
     EXPECT_EQ(to_tcl(model), R"(rcx_model odd\ name\$\[x\] {
     rcx_units -length um -resistance ohm -capacitance fF
     rcx_layer M\{1 -width 0.30000000000000004 -resistance 0.3333333333333333 -ground_capacitance 0.12345678901234568 -coupling_capacitance 0.1
     rcx_via V\;1 -resistance 1e-09 -capacitance 0
+    rcx_route_factors M\{1 -resistance 0.3333333333333333 -ground_capacitance 0 -coupling_capacitance 1.25
+    rcx_route_factors V\;1 -resistance 1.5 -ground_capacitance 1
     rcx_corner a\ b -resistance_scale 1 -capacitance_scale 1
     rcx_corner own -resistance_scale 1.1 -capacitance_scale 1 {
         rcx_layer M\{1 -width 0.30000000000000004 -resistance 0.5 -ground_capacitance 0.12345678901234568 -coupling_capacitance 0.1

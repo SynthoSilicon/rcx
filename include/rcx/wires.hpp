@@ -32,6 +32,9 @@ namespace rcx
         /// @brief In place of those two, from a model that says what they are by
         /// the metal around a wire. See NearbyMetal.
         std::optional<CapacitanceTable> table = std::nullopt;
+        /// @brief The model's RouteFactors for what the table gives. The values
+        /// above have theirs in them already.
+        double ground_factor = 1.0, coupling_factor = 1.0;
 
         friend bool operator==(const WireLayer &, const WireLayer &) = default;
     };
@@ -59,6 +62,8 @@ namespace rcx
         std::vector<double> via_ohms;
         /// @brief Those vias' capacitance to ground, which only a model has.
         std::vector<double> via_farads;
+        /// @brief The cut layers between the two, by name.
+        std::vector<std::vector<std::string>> via_cuts;
         /// @brief From the bottom; never empty.
         std::vector<LayerPair> pairs;
 
@@ -68,8 +73,8 @@ namespace rcx
         friend bool operator==(const Wires &, const Wires &) = default;
     };
 
-    /// @brief Reads them, with R and C from the model if there is one:
-    /// options.model_corner says which corner. An error names the layer and
+    /// @brief Reads them, with R and C from the model if there is one, times its
+    /// route factors: options.model_corner says which corner. An error names the layer and
     /// what it lacks.
     std::expected<Wires, std::string> read_wires(const le::Root &root, le::TechnologyId technology, const Options &options,
                                                  const std::optional<Model> &model);

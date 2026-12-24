@@ -262,8 +262,8 @@ write one from.
 ## This extension
 
 rcx writes RC estimates of placed designs as the core's `NetParasitics`.
-`docs/ESTIMATES.md`, `docs/MODEL_FILES.md` and `docs/TEST_LAYOUTS.md` say how,
-for users.
+`docs/ESTIMATES.md`, `docs/MODEL_FILES.md`, `docs/TEST_LAYOUTS.md` and
+`docs/ROUTE_FACTORS.md` say how, for users.
 
 - **Files:** `steiner` (a tree over points), `model` (a process's R and C, kept
   by name for the session), `capacitance_table` (a layer's C by the metal around
@@ -273,8 +273,11 @@ for users.
   `placed_pins` (where pins are), `estimate` (which nets to do, comparing with
   what's there, writing), `test_layout` (wires in known surroundings, to extract
   for a model's values), `read_test_layout` (that model, from the SPEF),
-  `source_file` (the date, checksum and program of a file). `steiner`, `wires`
-  and `network` know nothing of sessions.
+  `source_file` (the date, checksum and program of a file), `routed_nets` (a
+  finished design's extracted nets beside the parts of their estimates),
+  `route_factors` (the fit to those), `error_report` (the figures).
+  `net_parts.hpp` is what `estimate` gives `routed_nets`. `steiner`, `wires`,
+  `network` and `route_factors` know nothing of sessions.
 - **No mutation listener.** An edit a listener makes isn't reported to other
   extensions' listeners, so a timer wouldn't hear of it. `update()` reads the
   change log and the connectivity's changes instead.
@@ -285,6 +288,10 @@ for users.
   `Chip::update()`, which compares with an estimate that has nothing saved.
 - **A model's values** reach an estimate only through `Wires`, which every run
   reads again and compares, so a changed model needs no other rule.
+- **What `error_report` returns leaves the place where a process's data has to
+  stay.** It holds errors as shares, and never a value, a size in microns or a
+  name. `ErrorReport.HasNothingElseInIt` checks this with another process and
+  other names: extend it with whatever you add.
 - **Never keep a `FlatConnectivity`** past the view: its next edit would copy
   it. The `weak_ptr` tells whether it's the same one, as a version alone
   can't.
