@@ -87,8 +87,8 @@ compare estimates with finished designs: [ROUTE_FACTORS.md](ROUTE_FACTORS.md).
 It's an error if a measured net isn't in the SPEF, has no resistance from pin to
 pin or is reduced, or if no wire has any coupling. So is a capacitance to one
 part of a wire's surroundings that falls as the wire gets longer, by more than 5%
-of the wire's whole. One that falls by less is 0 in the model, and beyond 1% the
-command says how many there were. Wires of a rule's width are
+of the wire's whole. One that falls by less is 0 in the model, with the
+wire's whole as it was, and beyond 1% the command says how many there were. Wires of a rule's width are
 extracted, but not in the model: it has only each layer's own width.
 
 ## What it needs

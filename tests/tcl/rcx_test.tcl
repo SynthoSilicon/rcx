@@ -496,7 +496,7 @@ foreach pattern [list "# Route factors, from finished designs:\n#   tiny  $folde
 # What is printed ends with the report, which has none of the names above it.
 expect "fitted" [rcx_fit_route_factors_cmd made $folder/tiny.nets $folder/again.nets ""] 0
 set report [text_of $folder/report.txt]
-expect "the report is printed too" [string range [rcx_last_messages_cmd] end-[string length $report]+1 end] $report
+expect "the report is printed too" [string range [rcx_last_messages_cmd] end-[expr {[string length $report] - 1}] end] $report
 foreach pattern {"rcx: route factors of model made\n*\nM3  *" "*rcx: below, layer 1 is M2, layer 2 is M3\n*" "*rcx: design 2 is tiny, from *again.nets\n\nrcx error report*"} {
     expect "printed: $pattern" [string match $pattern [rcx_last_messages_cmd]] 1
 }
@@ -636,7 +636,7 @@ expect "nothing to mark" [string first * [rcx_last_messages_cmd]] -1
 expect_error "no folder" "rcx_read_test_layout: can't write $folder/none/report.txt" {rcx_read_test_layout read $list -spef $typ -report $folder/none/report.txt}
 rcx_read_test_layout read $list -spef [list typ $typ slow $slow] -limit 3 -report $folder/report.txt
 set report [text_of $folder/report.txt]
-expect "both corners" [string match "rcx error report*\nCorner 1\n * layer 1 * layer 2 \n*\nlength * -1.0 *\nCorner 2\n*\nlength * -9.1\\**\n\\* are more than 3% off*" $report] 1
+expect "both corners" [string match "rcx error report*\nCorner 1\n * layer 1 * layer 2 \n*\nlength * -0.5 *\nCorner 2\n*\nlength * -4.8\\**\n\\* are more than 3% off*" $report] 1
 foreach name {M1 typ slow read tiles} {
     expect "$name in the report" [string first $name $report] -1
 }

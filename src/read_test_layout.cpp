@@ -326,7 +326,8 @@ namespace rcx
         };
 
         ExtractedValues found;
-        // A table has nothing below 0.
+        // A table has nothing below 0. The whole is right even so, and stays as
+        // it is.
         const auto raise = [&](const Group &group, Capacitance &femtofarads) -> std::expected<void, std::string> {
             const double total = femtofarads.total();
             for (const Part &part : kParts)
@@ -345,6 +346,9 @@ namespace rcx
                     found.below_zero.most = std::max(found.below_zero.most, below);
                 }
             }
+            if (const double now = femtofarads.total(); now > total)
+                for (const Part &part : kParts)
+                    femtofarads.*part.femtofarads = rounded(femtofarads.*part.femtofarads * total / now);
             return {};
         };
         bool coupled = false;

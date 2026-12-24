@@ -513,6 +513,12 @@ TEST_F(ReadTestLayout, ALittleBelowZero)
     const TestLayoutModel made = ok(read());
     EXPECT_GT(made.below_zero.count, 0u);
     EXPECT_NEAR(made.below_zero.most, 0.03, 1e-4);
+    for (const CapacitanceTable::Row &row : made.model.layers[0].table->rows)
+        if (row.above == 0.0625)
+        {
+            EXPECT_EQ(row.femtofarads.over, 0.0);
+            EXPECT_NEAR(row.femtofarads.total(), 0.05, 1e-6);
+        }
     // Each corner has its own.
     const TestLayoutModel both = ok(read({{"a", spef}, {"b", spef}}));
     EXPECT_EQ(both.below_zero.count, 2 * made.below_zero.count);
