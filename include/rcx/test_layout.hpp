@@ -62,6 +62,16 @@ namespace rcx
         double lower_um = 0.0, upper_um = 0.0;
     };
 
+    /// @brief What a test layout's list says of its measured nets.
+    struct TestList
+    {
+        std::vector<TestWire> wires;
+        std::vector<TestChain> chains;
+    };
+    /// @brief Reads what TestLayout::write_list wrote. An error starts with the
+    /// line it's on.
+    std::expected<TestList, std::string> read_list(std::istream &in);
+
     class TestLayout
     {
     public:

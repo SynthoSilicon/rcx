@@ -3,8 +3,8 @@
 A model's values are only as good as where they come from. A test layout gets
 them from the extractor you trust: it's a design of straight wires, each in
 surroundings that are known exactly, and of chains of vias. Extract it at each
-of your corners, and the SPEF has what [a model](MODEL_FILES.md)'s tables and
-vias need.
+of your corners, and [read the SPEF back](#reading-it-back) as
+[a model](MODEL_FILES.md).
 
 ```tcl
 read_lef tech.lef
@@ -29,6 +29,59 @@ with these settings:
 - `VSS` counts as ground.
 - The layout isn't changed first, such as by routing it again. Do add metal fill
   if your finished designs are extracted with theirs.
+
+## Reading it back
+
+```tcl
+rcx_read_test_layout n45 calibration/tiles.tiles -spef {typ typ.spef cworst cworst.spef}
+rcx_write_model n45 n45.tcl
+```
+
+This makes the model `n45`, with a [table](MODEL_FILES.md#capacitance-tables)
+and a resistance for each layer that was measured, and the R and C of the vias.
+The first corner's values are the model's, and every other corner has its own.
+With one corner, `-spef typ.spef` does. It needs no LEF, only the list and the
+SPEF, and doesn't change the database.
+
+`rcx_write_model` keeps it in a file, which starts with where it's from:
+
+```tcl
+# RC model n45, written by rcx on 2026-12-24 at 14:05
+# Layers and vias, from the test layout calibration/tiles.tiles:
+#   typ     typ.spef     2026-12-23 18:20  sha256 3f1c09d2a4b7e650
+#   cworst  cworst.spef  2026-12-23 18:52  sha256 a80257be19c3d4f7
+# Extractor, as these files name it: ...
+```
+
+The date is the file's own, and the last number is the start of what `sha256sum`
+prints for it. They are comments: a model that is read from a file and written
+again no longer has them.
+
+It also prints how far the model is from the wires that [check](#the-checks)
+what its tables leave out, for each layer, at the corner where it's furthest off.
+A number above 0 means that the model has too much. Those beyond `-limit`, 2%
+if left out, have a `*`. This is an open 45 nm kit, extracted with OpenRCX:
+
+```
+rcx: model n45: 8 layers and 7 cut layers at 1 corner, from 2660 wires and 14 via chains
+How far the model is from what was extracted, in %:
+                       metal1    metal2    metal3    metal4    metal5    metal6    metal7    metal8
+next_gap                 +0.0      -2.2*     -0.1      +0.0      +0.0      +0.0      +0.0      +0.0
+beside_width x3          -5.3*     +0.0      +0.0      +0.0      +0.0      +0.0      +0.0      +0.0
+beside_width x10         -5.3*     +0.0      +0.0      +0.0      +0.0      +0.0      +0.0      +0.0
+other_gap none           +3.8*     -3.8*     +0.0      +0.0      +0.0      +0.0      +0.0      +0.0
+gap                      -1.5      -0.1      +0.3      +0.6      +0.0      +0.4      +0.2     +25.0*
+...
+* are more than 2% off: TEST_LAYOUTS.md says what each one checks
+```
+
+Each is for one kind of wire, chosen to show one effect, so none of them is the
+error of a whole design. `resistance` is for the wires of the tables: how far the
+layer's resistance, their average, is from the one that differs most.
+
+It's an error if a measured net isn't in the SPEF, has no resistance from pin to
+pin or is reduced, or if no wire has any coupling. Wires of a rule's width are
+extracted, but not in the model: it has only each layer's own width.
 
 ## What it needs
 
@@ -107,10 +160,27 @@ layers in a staircase: one with 2 vias and one with 10, with about the same
 length of wire on each layer. What the longer one has more, once the wires'
 own R and C are taken off, is that of 8 vias.
 
+## The model's values
+
+Every value for a micron of wire is from the two lengths of a tile, as above. The
+wire's resistance is from one pin to the other, through all that lies between
+them, and its capacitance has four parts:
+
+| In the table | To |
+|---|---|
+| `beside` | the wires on both sides: `_left`, `_right`, `_left2` and `_right2` |
+| `over` | `_above` |
+| `under` | `_below` |
+| `ground` | everything else: `VSS`, metal fill and the wires of other tiles |
+
+A coupling that the SPEF has under both nets counts once. Values are kept to six
+digits, about as many as SPEF files have. A row for a layer beyond lines on every 2nd track, or
+beyond solid metal, is there for each share of it but always the same.
+
 ## The checks
 
 A table leaves things out. A few more tiles for each layer say how much that
-matters in your process. Each is a wire of the usual width with a wire on the
+matters in your process, when it's [read back](#reading-it-back). Each is a wire of the usual width with a wire on the
 next track on both sides and lines on every 2nd track above and below, but for
 one thing:
 
@@ -118,10 +188,10 @@ one thing:
 |---|---|---|
 | `next_gap` | no wires after the ones beside it | that only the nearest wire on each side matters |
 | `beside_width` | wires beside it that are 3 and 10 times as wide | that their width doesn't matter |
-| `other_gap` | on one side no wire, or one on the 3rd track | that the two sides can be averaged |
+| `other_gap` | on one side no wire (`none`), or one on the 3rd track | that the two sides can be averaged |
 | `gap` | one and a half tracks | the values between two gaps |
-| `share` | lines on every 4th track, with wires beside it and without | the values between two shares |
-| `share_2` | nothing on the next layers, and on the ones after a line on every 8th track, or solid metal | the same for those |
+| `share` | lines on every 4th track, with wires beside it and without (`alone`) | the values between two shares |
+| `share_2` | nothing on the next layers, and on the ones after a line on every 8th track, or solid metal (`solid`) | the same for those |
 | `hidden` | lines on the next layers, nothing on the ones after | that every 2nd track hides what is beyond it |
 | `density` | its own layer full, out to 20 um | that metal further away on the layer doesn't matter |
 | `length` | four times as long | that capacitance grows evenly with length |

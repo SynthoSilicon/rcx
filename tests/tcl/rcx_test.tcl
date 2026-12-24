@@ -423,9 +423,93 @@ set file [open $list]
 set lines [split [read $file] "\n"]
 close $file
 expect "wide wires" [expr {[llength [lsearch -all -regexp $lines {^tile_\d+ +- +M2 +0.2 }]] > 0}] 1
+
+# Read back, as if extracted: 2 ohm a micron, and 0.1 fF to ground and 0.05 to
+# each wire beside, or this times as much. The check called length has more.
+proc extract {path lines times more} {
+    set file [open $path w]
+    puts $file "*SPEF \"IEEE 1481-1998\"\n*DESIGN \"tiles\"\n*PROGRAM \"Tests\"\n*VERSION \"1\"\n*DIVIDER /\n*DELIMITER :\n*BUS_DELIMITER \[ \]"
+    puts $file "*T_UNIT 1 NS\n*C_UNIT 1 FF\n*R_UNIT 1 OHM\n*L_UNIT 1 HENRY\n"
+    foreach line $lines {
+        if {[string match tile_* $line]} {
+            lassign $line net check layer width length left right
+            set ground [expr {0.1 * $length * $times * ($check eq "length" ? $more : 1.0)}]
+            set ohms [expr {2.0 * $length * $times}]
+            set beside [expr {0.05 * $length * $times}]
+        } elseif {[string match chain_* $line]} {
+            lassign $line net lower cut upper via vias lower_length upper_length
+            set ground [expr {(0.1 * ($lower_length + $upper_length) + 0.02 * $vias) * $times}]
+            set ohms [expr {(2.0 * ($lower_length + $upper_length) + 5.0 * $vias) * $times}]
+            lassign {none none} left right
+        } else {
+            continue
+        }
+        set caps "1 ${net}_a $ground\n"
+        foreach side {left right} gap [list $left $right] {
+            if {$gap ne "none"} {
+                append caps "[expr {$side eq "left" ? 2 : 3}] ${net}_a ${net}_${side}_a $beside\n"
+                puts $file "*D_NET ${net}_$side $beside\n*CONN\n*P ${net}_${side}_a I\n*CAP\n1 ${net}_${side}_a ${net}_a $beside\n*END\n"
+            }
+        }
+        puts $file "*D_NET $net $ground\n*CONN\n*P ${net}_a I\n*P ${net}_b O\n*CAP\n$caps*RES\n1 ${net}_a ${net}_b $ohms\n*END\n"
+    }
+    close $file
+}
+set typ $folder/typ.spef
+set slow $folder/slow.spef
+extract $typ $lines 1.0 1.01
+extract $slow $lines 1.5 1.1
+expect_error "no list" "rcx_read_test_layout: takes a model's name and a test layout's list*" {rcx_read_test_layout read}
+expect_error "no list" "rcx_read_test_layout: takes a model's name and a test layout's list*" {rcx_read_test_layout read -spef $typ}
+expect_error "a value" "rcx_read_test_layout: takes a model's name and a test layout's list*" {rcx_read_test_layout read $list -spef}
+expect_error "no SPEF" "rcx_read_test_layout: needs -spef, with one file, or a list of corners*" {rcx_read_test_layout read $list}
+expect_error "a corner alone" "rcx_read_test_layout: needs -spef, with one file, or a list of corners*" {rcx_read_test_layout read $list -spef [list typ $typ slow]}
+expect_error "not a list" "rcx_read_test_layout: needs -spef, with one file, or a list of corners*" {rcx_read_test_layout read $list -spef "\{"}
+expect_error "an option" "rcx_read_test_layout: unknown option -x" {rcx_read_test_layout read $list -x 1}
+expect_error "a limit" "rcx_read_test_layout: -limit takes a percentage of 0 or more, got \"-1\"" {rcx_read_test_layout read $list -spef $typ -limit -1}
+expect_error "a limit" "rcx_read_test_layout: -limit takes a percentage of 0 or more, got \"few\"" {rcx_read_test_layout read $list -spef $typ -limit few}
+expect_error "a corner twice" "rcx_read_test_layout: corner typ is given twice" {rcx_read_test_layout read $list -spef [list typ $typ typ $slow]}
+expect_error "no such list" "rcx_read_test_layout: can't read $folder/none.tiles" {rcx_read_test_layout read $folder/none.tiles -spef $typ}
+expect_error "no such SPEF" "rcx_read_test_layout: *$folder/none.spef*" {rcx_read_test_layout read $list -spef $folder/none.spef}
+expect_error "no model from any of them" "*there is no model read: there is *" {rcx_write_model read $path}
+expect "its name" [rcx_read_test_layout read $list -spef [list typ $typ rc_corner:slow $slow]] read
+# What it prints, by the C++ below the command.
+rcx_write_test_layout one -directory $folder -min_layer M2 -max_layer M2
+set file [open $folder/one.tiles]
+extract $folder/one.spef [split [read $file] "\n"] 1.0 1.0
+close $file
+expect_error "one layer" "rcx_read_test_layout: the model can't be used: it has fewer than two layers" {rcx_read_test_layout one $folder/one.tiles -spef $folder/one.spef}
+expect "read" [rcx_read_test_layout_cmd read $list "typ\n$typ\nslow\n$slow" 0.02] 0
+foreach pattern {
+    "rcx: model read: 2 layers and 1 cut layer at 2 corners, from *"
+    "*\nrcx: * wires of rules' widths left out: *"
+    "*\nHow far the model is from what was extracted, in %, at the worst corner:\n * M1 * M2 \nnext_gap * +0.0 * +0.0 *"
+    "*\nlength * -4.8\\**\n\\* are more than 2% off: TEST_LAYOUTS.md*"
+} {
+    expect "the checks: $pattern" [string match $pattern [rcx_last_messages_cmd]] 1
+}
+expect "read" [rcx_read_test_layout_cmd read $list "\n$typ" 0.02] 0
+expect "nothing to mark" [string first * [rcx_last_messages_cmd]] -1
+rcx_read_test_layout read $list -spef [list typ $typ slow $slow] -limit 20
+rcx_write_model read $path
+set file [open $path]
+set text [read $file]
+close $file
+foreach pattern [list "# RC model read, written by rcx on 2*\n# Layers and vias, from the test layout $list:\n#   typ   $typ  *sha256 *\n#   slow  $slow *\n# Extractor, *Tests 1\n\nrcx_model read *" \
+    "*rcx_layer M2 -width 0.1 -resistance 2 -table*rcx_via V1 -resistance 5 -capacitance 0.02\n*" "*rcx_corner slow *rcx_layer M1 -width 0.1 -resistance 3 -table*rcx_via V1 -resistance 7.5 -capacitance 0.03\n*"] {
+    expect "the file: $pattern" [string match $pattern $text] 1
+}
+source $path
+rcx_write_model read $path
+set file [open $path]
+set again [read $file]
+close $file
+file delete $path
+# All but the comments, which go when a file is read.
+expect "the same values" [string range $again [string first rcx_model $again] end] [string range $text [string first "rcx_model read" $text] end]
 file delete -force $folder
 
-foreach command {rcx_estimate rcx_update rcx_report_layers rcx_model rcx_units rcx_layer rcx_via rcx_corner rcx_write_model rcx_write_test_layout} {
+foreach command {rcx_estimate rcx_update rcx_report_layers rcx_model rcx_units rcx_layer rcx_via rcx_corner rcx_write_model rcx_write_test_layout rcx_read_test_layout} {
     if {![string match "$command *" [$command -help]]} {
         error "$command -help: [$command -help]"
     }

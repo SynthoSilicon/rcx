@@ -5,15 +5,19 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <istream>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <ostream>
+#include <sstream>
 #include <string_view>
 #include <utility>
 
@@ -759,6 +763,88 @@ namespace rcx
             lines.push_back({chain.net, chain.lower, chain.cut, chain.upper, chain.via, std::to_string(chain.vias), um(chain.lower_um), um(chain.upper_um)});
         out << "\n";
         print();
+    }
+
+    std::expected<TestList, std::string> read_list(std::istream &in)
+    {
+        TestList list;
+        std::map<std::string, std::size_t> columns; // of the table that the line is in
+        std::string text;
+        for (std::size_t number = 1; std::getline(in, text); ++number)
+        {
+            std::istringstream line(text.substr(0, text.find('#')));
+            const std::vector<std::string> words{std::istream_iterator<std::string>(line), {}};
+            if (words.empty())
+                continue;
+            std::optional<std::string> error;
+            const auto fail = [&](std::string what) {
+                if (!error)
+                    error = std::format("line {}: {}", number, what);
+            };
+            if (words[0] == "wire" || words[0] == "chain")
+            {
+                columns.clear();
+                for (std::size_t i = 0; i < words.size(); ++i)
+                    columns.emplace(words[i], i);
+                continue;
+            }
+            if (columns.empty())
+                fail("the names of the columns come first, from wire or chain on");
+            else if (words.size() != columns.size())
+                fail(std::format("{} words for {} columns", words.size(), columns.size()));
+            const auto word = [&](const char *column) -> std::string {
+                const auto at = columns.find(column);
+                if (at != columns.end() && !error)
+                    return words[at->second];
+                fail(std::format("there is no column {}", column));
+                return {};
+            };
+            // A length or a share, with the word for one that there isn't.
+            const auto number_or = [&](const char *column, std::string_view none, double instead) {
+                const std::string value = word(column);
+                if (!none.empty() && value == none)
+                    return instead;
+                double read = 0.0;
+                const auto [end, problem] = std::from_chars(value.data(), value.data() + value.size(), read);
+                if (problem != std::errc{} || end != value.data() + value.size() || !std::isfinite(read) || read < 0.0)
+                    fail(std::format("{} is {}, which isn't a number of 0 or more", column, value));
+                return read;
+            };
+            const auto length = [&](const char *column) { return number_or(column, "", 0.0); };
+            const auto gap = [&](const char *column) { return number_or(column, "none", CapacitanceTable::kNone); };
+            const auto cover = [&](const char *column) {
+                const double share = number_or(column, "-", -1.0);
+                return share < 0.0 ? std::nullopt : std::optional(share);
+            };
+            if (columns.contains("chain"))
+                list.chains.push_back({.net = word("chain"),
+                                       .lower = word("lower"),
+                                       .cut = word("cut"),
+                                       .upper = word("upper"),
+                                       .via = word("via"),
+                                       .vias = int(length("vias")),
+                                       .lower_um = length("lower_length"),
+                                       .upper_um = length("upper_length")});
+            else
+            {
+                const std::string check = word("check"), density = word("density");
+                list.wires.push_back({.net = word("wire"),
+                                      .check = check == "-" ? "" : check,
+                                      .layer = word("layer"),
+                                      .width_um = length("width"),
+                                      .length_um = length("length"),
+                                      .gaps_um = {gap("gap"), gap("other_gap")},
+                                      .next_gap_um = gap("next_gap"),
+                                      .beside_width_um = length("beside_width"),
+                                      .covers = {cover("above"), cover("below"), cover("above_2"), cover("below_2")},
+                                      .dense = density == "dense"});
+            }
+            if (error)
+                return std::unexpected(*error);
+        }
+        if (list.wires.empty())
+            return std::unexpected("it has no wires");
+        return list;
     }
 
     std::expected<TestLayout, std::string> write_test_layout(le::ext::ExtensionContext &ctx, const std::string &name, const std::string &directory,

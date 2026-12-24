@@ -272,8 +272,9 @@ for users.
   `network` (one net's RC from its terminals),
   `placed_pins` (where pins are), `estimate` (which nets to do, comparing with
   what's there, writing), `test_layout` (wires in known surroundings, to extract
-  for a model's values). `steiner`, `wires` and `network` know nothing of
-  sessions.
+  for a model's values), `read_test_layout` (that model, from the SPEF),
+  `source_file` (the date, checksum and program of a file). `steiner`, `wires`
+  and `network` know nothing of sessions.
 - **No mutation listener.** An edit a listener makes isn't reported to other
   extensions' listeners, so a timer wouldn't hear of it. `update()` reads the
   change log and the connectivity's changes instead.

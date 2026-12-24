@@ -9,6 +9,8 @@ le_add_extension(rcx
         src/nearby_metal.cpp
         src/network.cpp
         src/placed_pins.cpp
+        src/read_test_layout.cpp
+        src/source_file.cpp
         src/steiner.cpp
         src/test_layout.cpp
         src/wires.cpp
@@ -21,6 +23,8 @@ le_add_extension(rcx
         tests/unit/nearby_metal_test.cpp
         tests/unit/network_test.cpp
         tests/unit/placed_pins_test.cpp
+        tests/unit/read_test_layout_test.cpp
+        tests/unit/source_file_test.cpp
         tests/unit/steiner_test.cpp
         tests/unit/test_layout_test.cpp
         tests/unit/update_test.cpp
