@@ -248,6 +248,8 @@ namespace rcx
             const std::int64_t least = std::max(dbu(kLengthUm), kLengthTracks * own.pitch);
             return round_up(least, step <= least ? step : longest);
         };
+        // Of a layer that lines cover, to six places, as it's for people to read.
+        const auto share = [](const Layer &layer, int every) { return std::round(1e6 * double(layer.width) / double(every * layer.pitch)) / 1e6; };
         // Adds a wire at so many times its shorter length. `covers` has how
         // often each layer has a line, in tracks: kSolid or kEmpty if it's all
         // covered or not at all.
@@ -264,7 +266,7 @@ namespace rcx
                     continue;
                 const bool hidden = i >= 2 && covers[i - 2] == kSolid;
                 if (!hidden)
-                    wire.covers[i] = covers[i] == kEmpty ? 0.0 : covers[i] == kSolid ? 1.0 : double(layer->width) / double(covers[i] * layer->pitch);
+                    wire.covers[i] = covers[i] == kEmpty ? 0.0 : covers[i] == kSolid ? 1.0 : share(*layer, covers[i]);
                 if (hidden || covers[i] == kEmpty)
                     continue;
                 widest = std::max(widest, layer->pitch);

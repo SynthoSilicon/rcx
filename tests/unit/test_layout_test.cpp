@@ -444,6 +444,17 @@ TEST(TestLayout, RulesAddWidthsAndGaps)
     expect_error(process.make({.rules = {"odd"}}), "rule odd can't be drawn on layer M2: its width is 0.151 um");
 }
 
+TEST(TestLayout, SharesAreToSixPlaces)
+{
+    Process process;
+    process.change("M3", {.pitch = 190});
+    const TestLayout layout = ok(process.make({.min_layer = "M2", .max_layer = "M2"}));
+    std::set<double> above;
+    for (const TestWire &wire : layout.wires())
+        above.insert(wire.covers[0].value());
+    EXPECT_EQ(above, (std::set{0.0, 0.065789, 0.131579, 0.263158, 1.0}));
+}
+
 TEST(TestLayout, NetsDontTouch)
 {
     Process process;
