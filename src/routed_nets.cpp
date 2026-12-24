@@ -301,6 +301,12 @@ namespace rcx
         if (found.nets.empty())
             return std::unexpected(std::format("no net has an extractor's R and C at RC corner {}: read the finished design's SPEF, extracted without reduction",
                                                data->name));
+        // Its coupling would be taken for ground's, and the factors for coupling
+        // would come out near 0.
+        const auto coupled = [](const RoutedNet &net) { return net.extracted.coupling_femtofarads > 0.0; };
+        const auto may_couple = [](const RoutedNet &net) { return std::ranges::any_of(net.parts, [](const auto &part) { return part.second.coupling_femtofarads > 0.0; }); };
+        if (std::ranges::none_of(found.nets, coupled) && std::ranges::any_of(found.nets, may_couple))
+            return std::unexpected(std::format("no net has any coupling to another at RC corner {}: extract the design with the coupling between nets kept", data->name));
         if (const auto added = add_sources(found, sources); !added)
             return std::unexpected(added.error());
         return found;

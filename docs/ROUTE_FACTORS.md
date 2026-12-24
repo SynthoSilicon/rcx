@@ -47,7 +47,8 @@ nothing in the database. It needs:
   Factors are only right for estimates with the same ones.
 
 Nets are left out, and counted, if a cell on them isn't placed or if the SPEF has
-no resistances for them.
+no resistances for them. It's an error if no net has any coupling to another, as
+the fit would then find that estimates should have none.
 
 A net's R is all its resistances added up. Its ground C is what the SPEF has to
 ground, to the power grid and to nets that aren't in the file. Its coupling C is

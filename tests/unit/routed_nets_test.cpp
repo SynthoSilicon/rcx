@@ -64,6 +64,12 @@ namespace
             return "*D_NET " + net + " 1\n*CONN\n" + pins + "*CAP\n" + caps + (res.empty() ? "" : "*RES\n" + res) + "*END\n\n";
         }
 
+        // n alone has R. m, which was reduced, has some coupling to it.
+        static std::string one_net(const std::string &farads = "1")
+        {
+            return section("n", "*I a:Y O\n*I b:A I\n", "1 a:Y " + farads + "\n", "1 a:Y b:A 5\n") + section("m", "*I c:Y O\n*I d:A I\n", "1 c:Y a:Y 0.25\n", "");
+        }
+
         static const RoutedNet *find(const RoutedNets &nets, const std::string &name)
         {
             const auto at = std::ranges::find(nets.nets, name, &RoutedNet::name);
@@ -131,7 +137,7 @@ TEST(RoutedNets, WithNearbyMetalToo)
                 total.coupling_farads += each;
         }
     }
-    chip.read(Finished::section("n", kPinsN, "1 a:Y 1\n", "1 a:Y b:A 5\n") + Finished::section("m", kPinsM, "1 c:Y 1\n", "1 c:Y d:A 5\n") +
+    chip.read(Finished::section("n", kPinsN, "1 a:Y 1\n2 a:Y c:Y 0.25\n", "1 a:Y b:A 5\n") + Finished::section("m", kPinsM, "1 c:Y 1\n", "1 c:Y d:A 5\n") +
               Finished::section("k", kPinsK, "1 b:Y 1\n", "1 b:Y c:A 5\n"));
     const RoutedNets nets = ok(routed_nets(chip.ctx, kOptions));
     ASSERT_EQ(nets.nets.size(), 3u);
@@ -177,7 +183,7 @@ TEST(RoutedNets, WhatWasExtracted)
 TEST(RoutedNets, WhatItLeavesOut)
 {
     Finished chip;
-    const std::string n = Finished::section("n", kPinsN, "1 a:Y 1\n", "1 a:Y b:A 5\n");
+    const std::string n = Finished::one_net();
     chip.read(n);
     chip.unplace("d");
     RoutedNets nets = ok(routed_nets(chip.ctx, kOptions));
@@ -198,7 +204,7 @@ TEST(RoutedNets, WhatItNeeds)
     expect_error(routed_nets(chip.ctx, {.model = "m"}), "there is no RC corner: read the finished design's SPEF first");
     ok(estimate(chip.ctx, kOptions));
     expect_error(routed_nets(chip.ctx, kOptions), "no net has an extractor's R and C at RC corner typ");
-    chip.read(Finished::section("n", kPinsN, "1 a:Y 1\n", "1 a:Y b:A 5\n"), "late");
+    chip.read(Finished::one_net(), "late");
     expect_error(routed_nets(chip.ctx, {.model = "m"}), "there are several RC corners");
     EXPECT_EQ(ok(routed_nets(chip.ctx, {.corner = "late", .model = "m"})).nets.size(), 1u);
     expect_error(routed_nets(chip.ctx, {.corner = "late"}), "there is no model");
@@ -212,11 +218,24 @@ TEST(RoutedNets, WhatItNeeds)
     expect_error(routed_nets(chip.ctx, {.corner = "late", .model = "m"}), "no net has all its cells placed: read the netlist and the DEF, and run link");
 }
 
+TEST(RoutedNets, ExtractedWithoutCoupling)
+{
+    Finished chip;
+    chip.read(Finished::section("n", kPinsN, "1 a:Y 1\n", "1 a:Y b:A 5\n"));
+    expect_error(routed_nets(chip.ctx, kOptions), "no net has any coupling to another at RC corner typ: extract the design with the coupling between nets kept");
+    // Which is no matter if the model has none either.
+    Model model = plain_model("none");
+    for (ModelLayer &layer : model.layers)
+        layer.coupling_femtofarads = 0.0;
+    chip.set(model);
+    EXPECT_EQ(ok(routed_nets(chip.ctx, {.corner = "typ", .model = "none"})).nets.size(), 1u);
+}
+
 TEST(RoutedNets, ItsSpefIsGone)
 {
     // The model couldn't say what it was made from.
     Finished chip;
-    chip.read(Finished::section("n", kPinsN, "1 a:Y 1\n", "1 a:Y b:A 5\n"), "late");
+    chip.read(Finished::one_net(), "late");
     std::filesystem::remove(chip.spef);
     expect_error(routed_nets(chip.ctx, {.corner = "late", .model = "m"}), chip.spef);
 }
@@ -224,7 +243,7 @@ TEST(RoutedNets, ItsSpefIsGone)
 TEST(RoutedNets, TheOnlyCornerAndItsOptions)
 {
     Finished chip;
-    chip.read(Finished::section("n", kPinsN, "1 a:Y 1\n", "1 a:Y b:A 5\n"));
+    chip.read(Finished::one_net());
     const RoutedNets nets = ok(routed_nets(chip.ctx, {.min_layer = "M3", .max_layer = "M6", .pair_lengths_um = {10.0, 20.5}, .model = "m"}));
     EXPECT_EQ(nets.options, "-min_layer M3 -max_layer M6 -pair_lengths {10 20.5}");
     EXPECT_EQ(nets.wire_layers, (std::vector<std::uint32_t>{2, 3, 4, 5}));
@@ -233,7 +252,7 @@ TEST(RoutedNets, TheOnlyCornerAndItsOptions)
 TEST(RoutedNets, ChangesNothing)
 {
     Finished chip;
-    chip.read(Finished::section("n", kPinsN, "1 a:Y 1\n", "1 a:Y b:A 5\n"));
+    chip.read(Finished::one_net());
     const std::uint64_t version = chip.session.read().root().mutation_version();
     ok(routed_nets(chip.ctx, kOptions));
     EXPECT_EQ(chip.session.read().root().mutation_version(), version);
@@ -275,7 +294,7 @@ TEST(RoutedNets, AFileMakesThemAgain)
     EXPECT_EQ(ok(read_text(text_of(some_nets()))), some_nets());
     // Those of a real design are cut to six digits, and then stay as they are.
     Finished chip;
-    chip.read(Finished::section("n", kPinsN, "1 a:Y 1.23456789\n", "1 a:Y b:A 5\n"));
+    chip.read(Finished::one_net("1.23456789"));
     const RoutedNets nets = ok(routed_nets(chip.ctx, kOptions)), read = ok(read_text(text_of(nets)));
     EXPECT_NEAR(read.nets[0].extracted.ground_femtofarads, 1.23457, 1e-12);
     EXPECT_EQ(ok(read_text(text_of(read))), read);
@@ -324,7 +343,7 @@ TEST(RoutedNets, InsideABlock)
         chip.place(view, layout, "y", chip.inv, y, {10000, 0});
         chip.place(view, chip.layout, "u", block, instance, {0, 20000});
     }
-    chip.read(Finished::section("u/w", "*I u/x:Y O\n*I u/y:A I\n", "1 u/x:Y 1\n", "1 u/x:Y u/y:A 5\n"));
+    chip.read(Finished::section("u/w", "*I u/x:Y O\n*I u/y:A I\n", "1 u/x:Y 1\n2 u/x:Y a:Y 1\n", "1 u/x:Y u/y:A 5\n") + Finished::section("n", kPinsN, "1 a:Y 1\n", ""));
     const RoutedNets nets = ok(routed_nets(chip.ctx, kOptions));
     ASSERT_EQ(nets.nets.size(), 1u);
     EXPECT_EQ(nets.nets[0].name, "u/w");

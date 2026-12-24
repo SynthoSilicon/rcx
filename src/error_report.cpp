@@ -63,6 +63,13 @@ namespace rcx
             return beyond > 0 ? std::format("* {} more than {:g}% off: TEST_LAYOUTS.md says what each one checks\n", beyond == 1 ? "is" : "are", 100.0 * limit) : std::string{};
         }
 
+        std::string raised(const BelowZero &below)
+        {
+            return below.count == 0 ? std::string{}
+                                    : std::format("{} of the tables' capacitances came out below 0, by up to {}% of their wire's, and {} 0 in the model\n", below.count,
+                                                  percent(below.most, false), below.count == 1 ? "is" : "are");
+        }
+
         // "10,000 to 100,000 nets", as an exact number may tell which design it
         // is.
         std::string roughly(std::size_t count)
@@ -225,7 +232,7 @@ namespace rcx
         const std::vector<ModelCorner> corners = made.model.corners.empty() ? std::vector{ModelCorner{}} : made.model.corners;
         for (std::size_t i = 0; i < corners.size(); ++i)
             text += std::format("\nCorner {}\n{}", i + 1, table(made, &corners[i].name, names, limit, beyond));
-        return text + marked(beyond, limit);
+        return text + marked(beyond, limit) + raised(made.below_zero);
     }
 
     std::string check_table(const TestLayoutModel &made, double limit)
@@ -235,6 +242,7 @@ namespace rcx
             names.push_back(layer.name);
         std::size_t beyond = 0;
         const std::string rows = table(made, nullptr, names, limit, beyond);
-        return std::format("How far the model is from what was extracted, in %{}:\n{}{}", made.model.corners.size() > 1 ? ", at the worst corner" : "", rows, marked(beyond, limit));
+        return std::format("How far the model is from what was extracted, in %{}:\n{}{}{}", made.model.corners.size() > 1 ? ", at the worst corner" : "", rows,
+                           marked(beyond, limit), raised(made.below_zero));
     }
 }

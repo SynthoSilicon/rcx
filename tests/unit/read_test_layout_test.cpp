@@ -468,7 +468,7 @@ TEST_F(ReadTestLayout, SaysWhatIsWrongWithTheSpef)
     extractor.change = [](const TestWire &wire, double &ohms, Capacitance &) { ohms = wire.layer == "M2" ? 7.0 : ohms; };
     expect_error(read(), "has no more resistance than tile_");
     extractor.change = [](const TestWire &wire, double &, Capacitance &femtofarads) { femtofarads.ground = wire.layer == "M2" ? 200.0 / wire.length_um : femtofarads.ground; };
-    expect_error(read(), "which is shorter");
+    expect_error(read(), "has less capacitance to ground than tile_");
 
     // A check is a share of what was extracted, so there has to be some.
     for (const auto &[check, error] : std::map<std::string, std::string>{{"density", "has no more capacitance than tile_"}, {"length", "has no capacitance"}})
@@ -497,6 +497,28 @@ TEST_F(ReadTestLayout, RoundingIsNoError)
     const TestLayoutModel made = ok(read());
     for (const CapacitanceTable::Row &row : made.model.layers[0].table->rows)
         EXPECT_TRUE(row.above != 0.0625 || row.femtofarads.over == 0.0) << row.femtofarads.over;
+    EXPECT_EQ(made.below_zero.count, 0u);
+}
+
+// An extractor's own error can too: that is said, up to a point.
+TEST_F(ReadTestLayout, ALittleBelowZero)
+{
+    double share = 0.03;
+    // On the wires of M1's table with a few lines above them: 0.05 fF a micron,
+    // of which less than none is to those lines.
+    extractor.change = [&](const TestWire &wire, double &, Capacitance &femtofarads) {
+        if (wire.layer == "M1" && wire.check.empty() && wire.covers[0] == 0.0625)
+            femtofarads = {.ground = 0.05 * (1.0 + share) * wire.length_um, .over = 10.0 - share * 0.05 * wire.length_um};
+    };
+    const TestLayoutModel made = ok(read());
+    EXPECT_GT(made.below_zero.count, 0u);
+    EXPECT_NEAR(made.below_zero.most, 0.03, 1e-4);
+    // Each corner has its own.
+    const TestLayoutModel both = ok(read({{"a", spef}, {"b", spef}}));
+    EXPECT_EQ(both.below_zero.count, 2 * made.below_zero.count);
+    EXPECT_NEAR(both.below_zero.most, 0.03, 1e-4);
+    share = 0.06;
+    expect_error(read(), "has less capacitance to the lines above it than tile_");
 }
 
 TEST_F(ReadTestLayout, SaysWhereItIsFrom)

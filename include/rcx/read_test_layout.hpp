@@ -45,6 +45,15 @@ namespace rcx
         double error = 0.0;
     };
 
+    /// @brief Capacitances to a part of a wire's surroundings that came out below
+    /// 0, by a little, and are 0 in the model: an extractor's own error, not that
+    /// of rounding.
+    struct BelowZero
+    {
+        std::size_t count = 0;
+        double most = 0.0; // as a share of the wire's whole capacitance
+    };
+
     /// @brief The layers and vias that the measured wires and chains give, for
     /// a corner or a model.
     struct ExtractedValues
@@ -52,6 +61,7 @@ namespace rcx
         std::vector<ModelLayer> layers;
         std::vector<ModelVia> vias;
         std::vector<CheckError> errors;
+        BelowZero below_zero;
         /// @brief Wires of another width than their layer's, which a model has
         /// no place for.
         std::size_t unused_wires = 0;
@@ -68,6 +78,7 @@ namespace rcx
     {
         Model model;
         std::vector<CheckError> errors; // at every corner
+        BelowZero below_zero;
         std::size_t wires = 0, chains = 0, unused_wires = 0;
     };
     /// @brief A model from a test layout's list and the SPEF of each corner. The

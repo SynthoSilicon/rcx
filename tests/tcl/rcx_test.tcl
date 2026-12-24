@@ -453,7 +453,8 @@ expect_near "coupling with factors" [total .cc_farads n1 own] [expr {1e-3 * 3 * 
 rcx_report_layers -model made
 
 # Fitted to a finished design. This one's SPEF is its estimate without factors,
-# with more R and less C.
+# with more R and less C. An estimate's coupling isn't to any net that is known,
+# so SPEF has it to ground.
 make_factors {}
 rcx_update
 set folder [file rootname $path]_routed
@@ -466,6 +467,15 @@ expect_error "no SPEF" "rcx_write_routed_nets: no net has an extractor's R and C
 read_spef -rc_corner typ -scale_res 1.3 -scale_cap 0.8 $folder/tiny.spef
 expect_error "which corner" "rcx_write_routed_nets: there are several RC corners*" {rcx_write_routed_nets $folder/tiny.nets -model made}
 expect_error "no folder" "rcx_write_routed_nets: can't write $folder/none/tiny.nets" {rcx_write_routed_nets $folder/none/tiny.nets -model made -rc_corner typ}
+expect_error "no coupling" "rcx_write_routed_nets: no net has any coupling to another at RC corner typ*" {rcx_write_routed_nets $folder/tiny.nets -model made -rc_corner typ}
+set ground [expr {$ground + $coupling}]
+rcx_model made {
+    rcx_units -length um -resistance ohm -capacitance fF
+    foreach layer {M1 M2 M3 M4} { rcx_layer $layer -width 0.1 -resistance 2 -ground_capacitance 0.15 -coupling_capacitance 0 }
+    foreach cut {V1 V2 V3} { rcx_via $cut -resistance 5 -capacitance 0.01 }
+}
+rcx_update
+expect_near "all to ground" [total .cap_farads n1 own] $ground
 expect "the file" [rcx_write_routed_nets $folder/tiny.nets -model made -rc_corner rc_corner:typ] $folder/tiny.nets
 file copy $folder/tiny.nets $folder/again.nets
 expect_error "no designs" "rcx_fit_route_factors: needs -designs*" {rcx_fit_route_factors made}
@@ -475,12 +485,12 @@ expect_error "no such file" "rcx_fit_route_factors: can't read $folder/none.nets
 expect_error "no folder" "rcx_fit_route_factors: can't write $folder/none/report.txt" {rcx_fit_route_factors made -designs $folder/tiny.nets -report $folder/none/report.txt}
 expect "no factors yet" [rcx_update] 0
 expect "the model" [rcx_fit_route_factors made -designs $folder/tiny.nets -check $folder/again.nets -report $folder/report.txt] made
-expect "every net" [rcx_update] 3
+expect "every net" [rcx_update] 4
 expect "R is fitted" [expr {abs([total .res_ohms n1 own] / $ohms - 1.3) < 0.02}] 1
 expect "ground is fitted" [expr {abs([total .cap_farads n1 own] / $ground - 0.8) < 0.02}] 1
 set text [written made $path]
 foreach pattern [list "# Route factors, from finished designs:\n#   tiny  $folder/tiny.spef  *sha256 *\n# Kept out of the fits, for checking:\n#   tiny  *\n\nrcx_model made *" \
-    "*\n    rcx_route_factors M3 -resistance 1.* -ground_capacitance 0.* -coupling_capacitance *\n    rcx_route_factors V1 -resistance *"] {
+    "*\n    rcx_route_factors M3 -resistance 1.* -ground_capacitance 0.* -coupling_capacitance 1\n    rcx_route_factors V1 -resistance *"] {
     expect "the file: $pattern" [string match $pattern $text] 1
 }
 # What is printed ends with the report, which has none of the names above it.

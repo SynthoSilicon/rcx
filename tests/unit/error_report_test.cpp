@@ -205,8 +205,14 @@ gap                      -2.0          -3.0
 share                       -         +25.0*
 * is more than 5% off: TEST_LAYOUTS.md says what each one checks
 )");
-    // One corner, with a name or without.
     TestLayoutModel made = checks();
+    made.below_zero = {.count = 1, .most = 0.012};
+    EXPECT_TRUE(error_report(made, 1.0).ends_with("+25.0 \n1 of the tables' capacitances came out below 0, by up to 1.2% of their wire's, and is 0 in the model\n")) << error_report(made, 1.0);
+    made.below_zero = {.count = 12, .most = 0.049};
+    EXPECT_TRUE(check_table(made, 0.05).ends_with("each one checks\n12 of the tables' capacitances came out below 0, by up to 4.9% of their wire's, and are 0 in the model\n"))
+        << check_table(made, 0.05);
+    // One corner, with a name or without.
+    made.below_zero = {};
     made.model.corners.clear();
     std::erase_if(made.errors, [](const CheckError &error) { return error.corner == "SecretMax"; });
     for (CheckError &error : made.errors)
