@@ -198,10 +198,10 @@ differently.
 
 On a design of a million cells, on a desktop PC, the first estimate takes about
 3 seconds and 2 GB, and an update after moving one cell well under a
-millisecond. With a model that depends on nearby metal the first estimate is no
-slower, but updates are: after moving one cell by up to 20 um, about 270 nets
-are looked at in 4 milliseconds, and after moving 1,000 cells, 230,000 nets in
-about a second.
+millisecond. With a model that has tables the first estimate takes 3 to 4
+seconds, and an update has more nets to do: after moving one cell by up to
+20 um, about 280 nets in 4 milliseconds, and after moving 1,000 cells, 240,000
+nets in about a second.
 
 A net whose RC comes out the same isn't written, so a timer listening for
 changes times only what changed.

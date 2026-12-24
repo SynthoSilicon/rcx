@@ -76,6 +76,31 @@ namespace rcx::test
         return model;
     }
 
+    // And tables that say what the second layers add to ground, 0.06 fF above
+    // and 0.03 below, where the next ones don't hide them.
+    inline Model far_model(const std::string &name = "dense")
+    {
+        Model model = dense_model(name);
+        for (ModelLayer &layer : model.layers)
+        {
+            CapacitanceTable table;
+            for (const CapacitanceTable::Row &near : layer.table->rows)
+                for (const double above : near.above < 1.0 ? std::vector{0.0, 1.0} : std::vector{0.0})
+                    for (const double below : near.below < 1.0 ? std::vector{0.0, 1.0} : std::vector{0.0})
+                    {
+                        CapacitanceTable::Row row = near;
+                        if (near.above < 1.0)
+                            row.above_2 = above;
+                        if (near.below < 1.0)
+                            row.below_2 = below;
+                        row.femtofarads.ground += 0.06 * above + 0.03 * below;
+                        table.rows.push_back(row);
+                    }
+            layer.table = std::move(table);
+        }
+        return model;
+    }
+
     // The same with no tables: the LEF's values alone.
     inline Model plain_model(const std::string &name = "plain")
     {

@@ -990,7 +990,7 @@ static void random_edits(bool metal)
         if (metal)
         {
             chip.die({{0, 0}, {side * 1000, side * 1000}});
-            chip.set(dense_model());
+            chip.set(seed % 2 ? far_model() : dense_model());
         }
         std::vector<le::ShapeId> straps;
         const auto place = [&] { return le::Point{std::int64_t(below(std::size_t(side))) * 1000, std::int64_t(below(std::size_t(side))) * 1000}; };
@@ -1123,7 +1123,7 @@ static void random_edits_of_every_kind(bool metal)
         if (metal)
         {
             chip.die({{0, 0}, {200000, 200000}});
-            chip.set(dense_model());
+            chip.set(seed % 2 ? far_model() : dense_model());
         }
         std::vector<le::DesignId> cells{chip.inv, chip.buf}, designs;
         std::vector<le::LayoutId> layouts{chip.layout};
