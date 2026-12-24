@@ -123,6 +123,7 @@ wire, averages the table over it, and counts what goes to signals' wires as
 coupling and what goes to the power grid as ground:
 [ESTIMATES.md](ESTIMATES.md#nearby-metal). The same model then works for a full
 design and a sparse one, and for one power grid and another.
+[TEST_LAYOUTS.md](TEST_LAYOUTS.md) says how to get a table from an extractor.
 
 The rows are every combination of the values that a column has, in any order:
 

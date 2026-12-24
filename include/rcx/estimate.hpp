@@ -59,6 +59,10 @@ namespace rcx
     /// An error if there are none.
     std::expected<std::vector<Report>, std::string> update(le::ext::ExtensionContext &ctx);
 
+    /// @brief The only Technology there is, or the current one: reading a file
+    /// makes one without making it the current one.
+    le::TechnologyId technology_of(const le::ext::ReadView &view);
+
     /// @brief The layers `options` put wires on, and their R and C.
     std::expected<Wires, std::string> wires(le::ext::ExtensionContext &ctx, const Options &options);
 }

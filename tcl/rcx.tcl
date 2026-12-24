@@ -350,3 +350,37 @@ register_command_help rcx_write_model \
         {<filename> {type file required 1 description {The file to write}}}
         {-help {type flag required 0 description {Show this usage message and return immediately}}}
     }
+
+# --- Test layouts ---
+
+proc rcx_write_test_layout {args} {
+    rcx::_help rcx_write_test_layout $args
+    if {[llength $args] % 2 == 0 || [string match -* [lindex $args 0]]} {
+        error "rcx_write_test_layout: takes a name, then options with their values"
+    }
+    set options [lassign $args name]
+    set options [rcx::_options rcx_write_test_layout $options {-directory . -min_layer {} -max_layer {} -rules {}}]
+    dict with options {}
+    set rules {}
+    foreach rule ${-rules} {
+        lappend rules [rcx::_name non_default_rule $rule]
+    }
+    rcx::_finish rcx_write_test_layout [rcx_write_test_layout_cmd $name ${-directory} [rcx::_name layer ${-min_layer}] \
+        [rcx::_name layer ${-max_layer}] [join $rules "\n"]]
+    set files {}
+    foreach ending {def v tiles} {
+        lappend files [file join ${-directory} $name.$ending]
+    }
+    return $files
+}
+register_command_help rcx_write_test_layout \
+    "rcx_write_test_layout \[-help\] <name> \[-directory directory\] \[-min_layer layer\] \[-max_layer layer\] \[-rules rules\] - Writes a layout of test wires, to calibrate a model with your own extractor" \
+    "Writes a design of straight wires in known surroundings and of chains of vias, for the current technology. Extract it with the tool you trust, at each of your corners: the R and C it finds are what a model's tables and vias are made from. Each routing layer has wires of its usual width, and of each rule's, at several distances from the wires beside them, with nothing, a few lines or solid metal on the layers above and below. A few more check what the tables leave out. Writes name.def, name.v, a netlist for tools that need one, and name.tiles, which says what each net is. Doesn't change the database. Returns the three files. Docs: TEST_LAYOUTS.md." \
+    {
+        {<name> {type str required 1 description {The design's name, and that of the files}}}
+        {-directory {type str required 0 description {Where to write the files, made if there is none (default: the current directory)}}}
+        {-min_layer {type str required 0 description {The lowest routing layer whose wires to measure (default: the lowest there is). Vias are measured from the lowest there is}}}
+        {-max_layer {type str required 0 description {The highest routing layer whose wires to measure (default: the third from the top, as the top two are taken to be for power, or the top one of four or fewer)}}}
+        {-rules {type str required 0 description {Non-default rules, by name, from the LEF or made with create_non_default_rule: wires of their widths and spacings are measured too (default: none)}}}
+        {-help {type flag required 0 description {Show this usage message and return immediately}}}
+    }

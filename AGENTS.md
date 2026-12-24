@@ -262,7 +262,8 @@ write one from.
 ## This extension
 
 rcx writes RC estimates of placed designs as the core's `NetParasitics`.
-`docs/ESTIMATES.md` and `docs/MODEL_FILES.md` say how, for users.
+`docs/ESTIMATES.md`, `docs/MODEL_FILES.md` and `docs/TEST_LAYOUTS.md` say how,
+for users.
 
 - **Files:** `steiner` (a tree over points), `model` (a process's R and C, kept
   by name for the session), `capacitance_table` (a layer's C by the metal around
@@ -270,7 +271,8 @@ rcx writes RC estimates of placed designs as the core's `NetParasitics`.
   layer pairs), `nearby_metal` (the grid of what is around the wires),
   `network` (one net's RC from its terminals),
   `placed_pins` (where pins are), `estimate` (which nets to do, comparing with
-  what's there, writing). `steiner`, `wires` and `network` know nothing of
+  what's there, writing), `test_layout` (wires in known surroundings, to extract
+  for a model's values). `steiner`, `wires` and `network` know nothing of
   sessions.
 - **No mutation listener.** An edit a listener makes isn't reported to other
   extensions' listeners, so a timer wouldn't hear of it. `update()` reads the

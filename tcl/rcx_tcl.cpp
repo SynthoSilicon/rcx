@@ -2,6 +2,7 @@
 // that make a context for the console's session and call the core.
 
 #include "rcx/estimate.hpp"
+#include "rcx/test_layout.hpp"
 
 #include <le/extension_tcl.hpp>
 
@@ -335,6 +336,23 @@ int rcx_model_text_cmd(const char *name)
     if (!model)
         return fail(ctx, model.error());
     ctx.data<Buffers>().result = rcx::to_tcl(*model);
+    return 0;
+}
+
+int rcx_write_test_layout_cmd(const char *name, const char *directory, const char *min_layer, const char *max_layer, const char *rules)
+{
+    le::ext::ExtensionContext ctx = context();
+    rcx::TestLayoutOptions options{.min_layer = min_layer, .max_layer = max_layer, .rules = {}};
+    std::istringstream lines(rules);
+    for (std::string rule; std::getline(lines, rule);)
+        options.rules.push_back(rule);
+    const auto layout = rcx::write_test_layout(ctx, name, directory, options);
+    if (!layout)
+        return fail(ctx, layout.error());
+    Buffers &buffers = ctx.data<Buffers>();
+    buffers.messages = std::format("rcx: test layout {}: {} wires to measure on layers {} to {}, {} via chains, {} nets, {:.0f} x {:.0f} um\n", name,
+                                   layout->wires().size(), layout->wires().front().layer, layout->wires().back().layer, layout->chains().size(),
+                                   layout->net_count(), layout->width_um(), layout->height_um());
     return 0;
 }
 

@@ -10,6 +10,7 @@ le_add_extension(rcx
         src/network.cpp
         src/placed_pins.cpp
         src/steiner.cpp
+        src/test_layout.cpp
         src/wires.cpp
     CORE_INCLUDE  include
     LINK          le::tbb
@@ -21,6 +22,7 @@ le_add_extension(rcx
         tests/unit/network_test.cpp
         tests/unit/placed_pins_test.cpp
         tests/unit/steiner_test.cpp
+        tests/unit/test_layout_test.cpp
         tests/unit/update_test.cpp
         tests/unit/wires_test.cpp
     # Tcl commands: SWIG declarations, and their C++ (linked into le_tcl only).

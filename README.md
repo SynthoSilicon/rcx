@@ -25,6 +25,8 @@ rcx_update              ;# only the nets on u42
 needs from the LEF, and what it leaves out.
 [docs/MODEL_FILES.md](docs/MODEL_FILES.md) says how to give a process's R, C and
 corners in a Tcl file, when the LEF has none or they are far off.
+[docs/TEST_LAYOUTS.md](docs/TEST_LAYOUTS.md) says how to get those values from an
+extractor that you trust.
 
 ## Commands
 
@@ -35,6 +37,7 @@ corners in a Tcl file, when the LEF has none or they are far off.
 | `rcx_report_layers` | Prints the R and C of each layer, and the branches that go on it |
 | `rcx_model` | Makes a model of a process's R and C, with `rcx_units`, `rcx_layer`, `rcx_via` and `rcx_corner` in its block |
 | `rcx_write_model` | Writes a model as a Tcl file |
+| `rcx_write_test_layout` | Writes a layout of wires and vias to extract, to make a model from |
 
 `help <command>` in `le_shell` lists their options.
 

@@ -369,7 +369,63 @@ vwait background
 expect "from the event loop" $background "rcx_model n: line 2 of the block: rcx_via V1: needs -resistance"
 file delete $path
 
-foreach command {rcx_estimate rcx_update rcx_report_layers rcx_model rcx_units rcx_layer rcx_via rcx_corner rcx_write_model} {
+# Test layouts. The LEF has no vias, which they need.
+set folder [file rootname $path]_layouts
+expect_error "no vias" "rcx_write_test_layout: there is no via between layers M1 and M2 to draw*" {rcx_write_test_layout tiles -directory $folder}
+expect "nothing written" [file exists $folder] 0
+set vias [file rootname $path]_vias.lef
+set file [open $vias w]
+puts $file "VERSION 5.8 ;"
+foreach {via layers} {VIA1 {M1 V1 M2} VIA2 {M2 V2 M3}} {
+    puts $file "VIA $via DEFAULT"
+    foreach layer $layers {
+        puts $file "  LAYER $layer ; RECT -0.05 -0.05 0.05 0.05 ;"
+    }
+    puts $file "END $via"
+}
+puts $file "END LIBRARY"
+close $file
+read_lef -library cells $vias
+file delete $vias
+create_non_default_rule -technology [get_technologies] -name wide
+create_non_default_rule_layer -non_default_rule non_default_rule:wide -layer_name M2 -width 0.2 -spacing 0.2
+expect_error "no name" "rcx_write_test_layout: takes a name, then options*" {rcx_write_test_layout}
+expect_error "no name" "rcx_write_test_layout: takes a name, then options*" {rcx_write_test_layout -directory $folder}
+expect_error "a value" "rcx_write_test_layout: takes a name, then options*" {rcx_write_test_layout tiles -directory}
+expect_error "an option" "rcx_write_test_layout: unknown option -x" {rcx_write_test_layout tiles -x 1}
+expect_error "a name" "rcx_write_test_layout: \"a b\" can't be a design's name*" {rcx_write_test_layout "a b"}
+expect_error "a layer" "rcx_write_test_layout: M9 isn't a routing layer" {rcx_write_test_layout tiles -directory $folder -max_layer M9}
+expect_error "a rule" "rcx_write_test_layout: the technology has no non-default rule a b" {rcx_write_test_layout tiles -directory $folder -rules {wide {a b}}}
+
+# What a P&R tool or an extractor would read: the netlist and the layout match.
+set designs [get_designs]
+set files [rcx_write_test_layout tiles -directory $folder -min_layer layer:M1 -max_layer layer:M2 -rules non_default_rule:wide]
+expect "the files" $files [list $folder/tiles.def $folder/tiles.v $folder/tiles.tiles]
+expect "no change to the database" [get_designs] $designs
+lassign $files def verilog list
+read_verilog -netlist -library tiles $verilog
+read_def -library tiles $def
+link
+current_schematic [get_schematics -of design:tiles]
+current_layout [get_layouts -of design:tiles]
+set routes 0
+foreach route [get_routes] {
+    set name [get_properties $route .name]
+    if {$name eq "VSS"} {
+        continue
+    }
+    expect "the net of $name" [get_properties $route .net] net:$name
+    incr routes
+}
+# Apart from those that the netlist has for its ports.
+expect "every net" $routes [expr {[llength [get_nets]] - [llength [get_ports]]}]
+set file [open $list]
+set lines [split [read $file] "\n"]
+close $file
+expect "wide wires" [expr {[llength [lsearch -all -regexp $lines {^tile_\d+ +- +M2 +0.2 }]] > 0}] 1
+file delete -force $folder
+
+foreach command {rcx_estimate rcx_update rcx_report_layers rcx_model rcx_units rcx_layer rcx_via rcx_corner rcx_write_model rcx_write_test_layout} {
     if {![string match "$command *" [$command -help]]} {
         error "$command -help: [$command -help]"
     }
