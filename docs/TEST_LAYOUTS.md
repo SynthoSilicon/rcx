@@ -7,7 +7,7 @@ of your corners, and [read the SPEF back](#reading-it-back) as
 [a model](MODEL_FILES.md).
 
 ```tcl
-read_lef tech.lef
+read_lef -library cells tech.lef
 rcx_write_test_layout tiles -directory calibration
 ```
 
