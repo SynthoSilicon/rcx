@@ -1,5 +1,5 @@
 #pragma once
-// The metal near a net's wires, which adds to their capacitance: how many of
+// The metal near a net's wires, which their capacitance goes to: how many of
 // the tracks beside a wire are in use, and how much of the layers above and
 // below is covered. It comes from the wires estimated for every net and from
 // the power grid, as shares of the cells of a coarse grid over the die.
@@ -37,7 +37,7 @@ namespace rcx
         static constexpr std::int64_t kMostCells = 2'000'000;
         /// @brief Shares are rounded to hundredths, so that a small change
         /// nearby leaves most nets' capacitance as it is.
-        static constexpr int kSteps = 100;
+        static constexpr int kSteps = AveragedTable::kSteps;
 
         /// @brief Whether any wire's capacitance depends on nearby metal.
         static bool matters(const Wires &wires);
@@ -85,21 +85,20 @@ namespace rcx
         Share beside(std::uint32_t layer, le::Point at) const;
         Share covered(std::uint32_t layer, le::Point at) const;
 
-        /// @brief The capacitance that nearby metal adds to a wire, in farads:
-        /// to ground from the power grid, and coupling from signals' wires.
-        struct Added
+        /// @brief A wire's capacitance in farads, by its layer's table: coupling
+        /// to signals' wires, and the rest to ground. 0 on a layer without one.
+        struct Farads
         {
             double ground = 0.0, coupling = 0.0;
         };
-        Added added(const Span &span) const;
+        Farads farads(const Span &span) const;
 
     private:
         friend class FixedMetal;
         struct Layer
         {
             double width = 0.0, pitch = 0.0; // dbu
-            // What a wire gets for each dbu and step of a share.
-            double beside = 0.0, above = 0.0, below = 0.0;
+            std::optional<AveragedTable> table; // of a layer that wires go on
             bool horizontal = false;
         };
         // A share in steps, each rounded.
@@ -130,8 +129,10 @@ namespace rcx
 
         le::Rect die_{};
         std::int64_t size_ = 1, columns_ = 1, rows_ = 1;
-        // From the layer below the lowest that wires go on to the one above
-        // the highest; first_ is the first one's index in Wires::layers.
+        double farads_ = 0.0; // of 1 fF per micron, for each dbu
+        // From below the lowest layer that wires go on to above the highest, by
+        // as many as the tables look at; first_ is the first one's index in
+        // Wires::layers.
         std::uint32_t first_ = 0;
         std::vector<Layer> layers_;
 

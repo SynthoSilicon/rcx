@@ -857,9 +857,7 @@ TEST(Update, MoreNetworksChangeThanTheLogHolds)
         for (const Report &report : reports)
             EXPECT_FALSE(report.full) << report.corner_name;
     };
-    Model model = dense_model("m");
-    for (ModelLayer &layer : model.layers)
-        layer.beside_femtofarads = layer.above_femtofarads = layer.below_femtofarads = 0.0;
+    Model model = plain_model("m");
     chip.set(model);
     ok(estimate(chip.ctx, {.corner = "a", .model = "m"}, other));
     for (const std::string corner : {"a", "b", "c"})

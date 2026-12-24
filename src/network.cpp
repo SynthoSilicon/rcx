@@ -183,13 +183,13 @@ namespace rcx
                 {
                     const le::Point end{from.x + (to.x - from.x) * segment / segments, from.y + (to.y - from.y) * segment / segments};
                     const std::uint32_t next = segment == segments ? node_at(wire.to, wire.layer) : add_node(end);
-                    const NearbyMetal::Added added = metal_ ? metal_->added({.layer = wire.layer, .from = start, .to = end}) : NearbyMetal::Added{};
+                    const NearbyMetal::Farads near = metal_ ? metal_->farads({.layer = wire.layer, .from = start, .to = end}) : NearbyMetal::Farads{};
                     start = end;
                     add_resistor(last, next, ohms);
                     for (const std::uint32_t node : {last, next})
                     {
-                        loads_[node].ground += (layer.ground_farads * segment_um + added.ground) / 2.0;
-                        loads_[node].coupling += (layer.coupling_farads * segment_um + added.coupling) / 2.0;
+                        loads_[node].ground += (layer.ground_farads * segment_um + near.ground) / 2.0;
+                        loads_[node].coupling += (layer.coupling_farads * segment_um + near.coupling) / 2.0;
                     }
                     last = next;
                 }

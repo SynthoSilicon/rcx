@@ -1,5 +1,5 @@
-// The map of nearby metal: its grid, what fills it, and what it adds to a
-// wire's capacitance. Then estimates and updates that use it.
+// The map of nearby metal: its grid, what fills it, and the capacitance a
+// wire has by it. Then estimates and updates that use it.
 
 #include "chip.hpp"
 
@@ -25,8 +25,8 @@ namespace
     }
 
     // Layers 0 to 4 with 1000 dbu per micron: even ones horizontal, 0.1 um wide
-    // tracks 0.2 um apart. Wires go on 1 and 2, whose capacitance grows by 1,
-    // 0.5 and 0.25 fF a micron with full metal beside, above and below them.
+    // tracks 0.2 um apart. Wires go on 1 and 2, which have 0.1 fF a micron, and
+    // 1, 0.5 and 0.25 more with full metal beside, above and below them.
     Wires make_wires()
     {
         Wires wires{.dbu_per_um = 1000.0, .layers = {}, .via_ohms = {1, 1, 1, 1}, .via_farads = {0, 0, 0, 0}, .pairs = {{.horizontal = 2, .vertical = 1}}};
@@ -36,18 +36,21 @@ namespace
                                     .width_um = 0.1,
                                     .pitch_um = 0.2,
                                     .ohms = 1.0,
-                                    .ground_farads = 0.1 * kFemto,
-                                    .farads_beside = 1.0 * kFemto,
-                                    .farads_above = 0.5 * kFemto,
-                                    .farads_below = 0.25 * kFemto});
+                                    .table = table_of({.ground = 0.1, .beside = 1.0, .over = 0.5, .under = 0.25}, 0.1)});
         return wires;
+    }
+    // Without the rows for something above.
+    CapacitanceTable without_above(CapacitanceTable table)
+    {
+        std::erase_if(table.rows, [](const CapacitanceTable::Row &row) { return row.above > 0.0; });
+        return table;
     }
     // Cells of 6 um: 30 tracks.
     NearbyMetal make_metal(const Wires &wires = make_wires(), const le::Rect &die = {{0, 0}, {60000, 60000}}) { return ok(NearbyMetal::make(die, wires)); }
 
-    // What it adds to a wire, in fF.
-    double ground(const NearbyMetal &metal, const Span &span) { return metal.added(span).ground / kFemto; }
-    double coupling(const NearbyMetal &metal, const Span &span) { return metal.added(span).coupling / kFemto; }
+    // A wire's, in fF.
+    double ground(const NearbyMetal &metal, const Span &span) { return metal.farads(span).ground / kFemto; }
+    double coupling(const NearbyMetal &metal, const Span &span) { return metal.farads(span).coupling / kFemto; }
 
     // A horizontal wire on layer 2 in the grid cell at the bottom left.
     Span wire(std::int64_t length, std::int64_t y = 1000) { return {.layer = 2, .from = {0, y}, .to = {length, y}}; }
@@ -64,16 +67,16 @@ TEST(NearbyMetal, OnlyMattersIfAWireDependsOnIt)
     Wires wires = make_wires();
     EXPECT_TRUE(NearbyMetal::matters(wires));
     for (WireLayer &layer : wires.layers)
-        layer.farads_beside = layer.farads_above = layer.farads_below = 0.0;
+        layer.table.reset();
     EXPECT_FALSE(NearbyMetal::matters(wires));
-    wires.layers[4].farads_beside = 1.0; // no wires go on it
+    wires.layers[4].table = table_of({}, 0.1); // no wires go on it
     EXPECT_FALSE(NearbyMetal::matters(wires));
-    for (double WireLayer::*value : {&WireLayer::farads_beside, &WireLayer::farads_above, &WireLayer::farads_below})
-    {
-        wires.layers[1].*value = 1.0;
-        EXPECT_TRUE(NearbyMetal::matters(wires));
-        wires.layers[1].*value = 0.0;
-    }
+    wires.layers[1].table = table_of({}, 0.1);
+    EXPECT_TRUE(NearbyMetal::matters(wires));
+    // Its wires have what the table says, and the others' nothing here.
+    const NearbyMetal metal = make_metal(wires);
+    EXPECT_NEAR(ground(metal, {.layer = 1, .from = {0, 0}, .to = {0, 4000}}), 4.0 * 0.11, 1e-9);
+    EXPECT_EQ(ground(metal, wire(4000)), 0.0);
 }
 
 TEST(NearbyMetal, Grid)
@@ -153,7 +156,7 @@ TEST(NearbyMetal, SharesOfWires)
     EXPECT_NEAR(coupling(metal, wire(4000)), 4.0 * 0.33 * 0.25, 1e-9);
     // Without a power grid, none of it is to ground.
     EXPECT_EQ(metal.beside(1, here).power, 0.0);
-    EXPECT_EQ(ground(metal, wire(4000)), 0.0);
+    EXPECT_NEAR(ground(metal, wire(4000)), 4.0 * 0.1, 1e-9);
 }
 
 TEST(NearbyMetal, CellsAtTheEdgeOfTheDie)
@@ -225,9 +228,9 @@ TEST(NearbyMetal, SignalsAndPowerApart)
         const double beside_wires = beside - beside_power, covering_wires = covered - covered_power;
         // On layer 2, what is beside it; on layer 1, what is above it.
         const Span low{.layer = 1, .from = {100, 0}, .to = {100, 4000}};
-        EXPECT_NEAR(ground(metal, wire(4000)), 4.0 * beside_power, 1e-9);
+        EXPECT_NEAR(ground(metal, wire(4000)), 4.0 * (0.1 + beside_power), 1e-9);
         EXPECT_NEAR(coupling(metal, wire(4000)), 4.0 * beside_wires, 1e-9);
-        EXPECT_NEAR(ground(metal, low), 4.0 * covered_power * 0.5, 1e-9);
+        EXPECT_NEAR(ground(metal, low), 4.0 * (0.1 + covered_power * 0.5), 1e-9);
         EXPECT_NEAR(coupling(metal, low), 4.0 * covering_wires * 0.5, 1e-9);
     };
     // Half of a cell under a strap, whose sides are one of the 15 tracks left,
@@ -324,7 +327,8 @@ TEST(NearbyMetal, TellsWhichNetsAChangeReaches)
     const Span low{.layer = 1, .from = {100, 0}, .to = {100, 5000}};
     for (const bool depends : {true, false})
     {
-        wires.layers[1].farads_above = depends ? 0.5 * kFemto : 0.0;
+        if (!depends)
+            wires.layers[1].table = without_above(*wires.layers[1].table);
         NearbyMetal metal = make_metal(wires);
         fill(metal, {wire(5000), low, {.layer = 2, .from = {50000, 0}, .to = {52000, 0}}});
         const Pieces beside = metal.pieces(std::vector{wire(1000)}), above = metal.pieces(std::vector{low}),
@@ -347,6 +351,74 @@ TEST(NearbyMetal, TellsWhichNetsAChangeReaches)
         }
         EXPECT_TRUE(changed);
     }
+}
+
+TEST(NearbyMetal, TwoLayersAway)
+{
+    // Wires on layer 1 have 0.2 fF more if all of layer 3 is covered and layer
+    // 2 isn't. That's to ground, whoever's metal it is.
+    Wires wires = make_wires();
+    CapacitanceTable table;
+    for (CapacitanceTable::Row row : wires.layers[1].table->rows)
+        if (row.above == 1.0)
+            table.rows.push_back(row);
+        else
+            for (const double beyond : {0.0, 1.0})
+            {
+                row.above_2 = beyond;
+                row.femtofarads.ground = 0.1 + 0.2 * beyond;
+                table.rows.push_back(row);
+            }
+    wires.layers[1].table = ok(checked(table));
+
+    NearbyMetal metal = make_metal(wires);
+    const Span low{.layer = 1, .from = {100, 0}, .to = {100, 4000}}, third{.layer = 3, .from = {100, 0}, .to = {100, 6000}};
+    const Pieces on_1 = metal.pieces(std::vector{low}), on_2 = metal.pieces(std::vector{wire(1000)});
+    metal.refresh();
+    EXPECT_NEAR(ground(metal, low), 4.0 * 0.1, 1e-9);
+    // Half of layer 3: signals' wires. Those on layer 2 see them as well.
+    fill(metal, std::vector<Span>(30, third));
+    EXPECT_NEAR(ground(metal, low), 4.0 * (0.1 + 0.5 * 0.2), 1e-9);
+    EXPECT_EQ(coupling(metal, low), 0.0);
+    EXPECT_TRUE(metal.changed(on_1));
+    EXPECT_TRUE(metal.changed(on_2));
+    // The same of power, which only the wires on layer 2 tell apart.
+    metal.remove(metal.pieces(std::vector<Span>(30, third)));
+    FixedMetal strap(metal);
+    strap.add(3, le::Rect{{0, 0}, {3000, 60000}});
+    metal.set_fixed(strap);
+    metal.refresh();
+    EXPECT_NEAR(ground(metal, low), 4.0 * (0.1 + 0.5 * 0.2), 1e-9);
+    EXPECT_FALSE(metal.changed(on_1));
+    EXPECT_TRUE(metal.changed(on_2));
+    // Half hidden by layer 2, then all.
+    fill(metal, std::vector<Span>(30, wire(6000)));
+    EXPECT_NEAR(ground(metal, low), 4.0 * (0.1 + 0.5 * 0.5 * 0.2), 1e-9);
+    fill(metal, std::vector<Span>(30, wire(6000)));
+    EXPECT_NEAR(ground(metal, low), 4.0 * 0.1, 1e-9);
+
+    // Without that column, layer 3 is nothing to layer 1.
+    NearbyMetal near = make_metal();
+    near.refresh();
+    fill(near, std::vector<Span>(30, third));
+    EXPECT_NEAR(ground(near, low), 4.0 * 0.1, 1e-9);
+    EXPECT_FALSE(near.changed(on_1));
+    // The layer below the lowest is there for layer 2, two down.
+    wires = make_wires();
+    wires.pairs = {{.horizontal = 2, .vertical = 3}};
+    for (CapacitanceTable::Row &row : table.rows)
+    {
+        std::swap(row.above, row.below);
+        std::swap(row.above_2, row.below_2);
+        std::swap(row.femtofarads.over, row.femtofarads.under);
+    }
+    wires.layers[2].table = ok(checked(table));
+    NearbyMetal down = make_metal(wires);
+    down.refresh();
+    const std::vector<Span> lowest(30, {.layer = 0, .from = {0, 1000}, .to = {6000, 1000}});
+    fill(down, lowest);
+    EXPECT_NEAR(ground(down, wire(4000)), 4.0 * (0.1 + 0.5 * 0.2), 1e-9);
+    EXPECT_TRUE(down.changed(down.pieces(std::vector{wire(1000)})));
 }
 
 TEST(NearbyMetal, WiresInPlaceOfPowerAreAChange)
@@ -413,10 +485,7 @@ TEST(NearbyMetal, EstimatesUseIt)
 {
     // Without it, 9 um of 0.11 fF.
     Row row;
-    Model plain = dense_model("plain");
-    for (ModelLayer &layer : plain.layers)
-        layer.beside_femtofarads = layer.above_femtofarads = layer.below_femtofarads = 0.0;
-    row.set(plain);
+    row.set(plain_model());
     ok(estimate(row.ctx, {.model = "plain"}));
     EXPECT_NEAR(row.femtofarads(), 9.0 * 0.11, 1e-9);
     // The net itself is the only wire: 9 um of the 360 um of track in two
@@ -660,10 +729,10 @@ TEST(NearbyMetal, AnUpdateFollowsTheDieAndTheLayers)
     EXPECT_FALSE(report.full);
     EXPECT_EQ(report.nets, 0u);
 
-    // Half as many tracks on M3: they're twice as full.
+    // Half as many tracks on M3, too far apart for their wires to couple.
     ok(row.session.write("edit").update_layer(row.layers.at("M3"), {.pitch = 400}));
     row.updated();
-    EXPECT_GT(row.femtofarads(), before);
+    EXPECT_NEAR(row.coupling(), 0.0, 1e-9);
     ok(row.session.write("edit").update_layer(row.layers.at("M3"), {.pitch_xy = le::Point{999, 200}, .clear_pitch = true}));
     row.updated();
     EXPECT_NEAR(row.femtofarads(), before, 1e-9);
@@ -700,40 +769,48 @@ TEST(NearbyMetal, AnUpdateFollowsTheModel)
     row.strap(row.layout, "M4", kOver);
     row.strap(row.layout, "M2", kOver);
     ok(estimate(row.ctx, row.options));
-    for (double ModelLayer::*value : {&ModelLayer::beside_femtofarads, &ModelLayer::above_femtofarads, &ModelLayer::below_femtofarads})
+    const double coupling = row.coupling(), typical = row.femtofarads();
+    Model model;
+    for (const auto part : kParts)
     {
-        const double before = row.femtofarads();
-        Model model = dense_model();
-        model.layers[2].*value *= 2.0;
+        model = dense_model();
+        scale(*model.layers[2].table, part, 2.0);
         row.set(model);
         EXPECT_TRUE(row.updated().full);
-        EXPECT_GT(row.femtofarads(), before);
+        EXPECT_GT(row.femtofarads(), typical);
         row.set(dense_model());
         row.updated();
-        EXPECT_NEAR(row.femtofarads(), before, 1e-9);
+        EXPECT_NEAR(row.femtofarads(), typical, 1e-9);
     }
-    // To one that doesn't depend on it, and back.
-    Model model = dense_model();
-    for (ModelLayer &layer : model.layers)
-        layer.beside_femtofarads = layer.above_femtofarads = layer.below_femtofarads = 0.0;
+    // Its gaps: wires on the next track but one now count, by a little.
+    model = dense_model();
+    for (CapacitanceTable::Row &gap : model.layers[2].table->rows)
+        if (gap.gap_um == 0.2)
+            gap.gap_um = 0.4;
     row.set(model);
+    row.updated();
+    EXPECT_GT(row.coupling(), coupling * 1.01);
+    // A share between nothing and all, which doesn't count here, and more rows
+    // for the second layer above, which does: it's empty, and hidden by M4.
+    model = dense_model();
+    CapacitanceTable &table = *model.layers[2].table;
+    for (const CapacitanceTable::Row &above : std::vector(table.rows))
+        if (above.above == 0.0)
+        {
+            table.rows.push_back(above);
+            table.rows.back().above = 0.5;
+        }
+    row.set(model);
+    row.updated();
+    EXPECT_NEAR(row.femtofarads(), typical, 1e-9);
+    // To one without tables, and back.
+    row.set(plain_model("dense"));
     row.updated();
     EXPECT_NEAR(row.femtofarads(), 9.0 * 0.11, 1e-9);
     row.set(dense_model());
     row.updated();
-    EXPECT_GT(row.femtofarads(), 9.0 * 0.25);
-    // What it has apart from that metal, in both parts.
-    model = dense_model();
-    model.layers[2].coupling_femtofarads = 0.07;
-    const double coupling = row.coupling();
-    row.set(model);
-    row.updated();
-    EXPECT_NEAR(row.coupling(), coupling + 9.0 * 0.07, 1e-9);
-    EXPECT_NEAR(row.ground(), 9.0 * (0.11 + 0.1 + 0.05), 1e-9);
-    row.set(dense_model());
-    row.updated();
-    // A corner scales what is added as well.
-    const double typical = row.femtofarads();
+    EXPECT_NEAR(row.femtofarads(), typical, 1e-9);
+    // A corner scales all of it.
     model = dense_model();
     model.corners = {{.name = "max", .capacitance_scale = 1.5}};
     row.set(model);
@@ -743,16 +820,114 @@ TEST(NearbyMetal, AnUpdateFollowsTheModel)
     model.corners[0].layers = {*layer_at(model, &model.corners[0], "M3")};
     row.set(model);
     EXPECT_EQ(row.updated().nets, 0u);
-    ModelLayer &own = model.corners[0].layers[0];
-    for (double ModelLayer::*value : {&ModelLayer::beside_femtofarads, &ModelLayer::above_femtofarads, &ModelLayer::below_femtofarads})
+    CapacitanceTable &own = *model.corners[0].layers[0].table;
+    const Capacitance full = {.ground = 0.11, .beside = coupling / 9.0, .over = 0.1, .under = 0.05};
+    for (const auto part : kParts)
     {
-        const double before = row.femtofarads(), share = value == &ModelLayer::beside_femtofarads ? coupling / 9.0 / 0.2 : 1.0;
-        const double added = own.*value;
-        own.*value *= 3.0;
+        const double before = row.femtofarads();
+        scale(own, part, 3.0);
         row.set(model);
         EXPECT_TRUE(row.updated().full);
-        EXPECT_NEAR(row.femtofarads(), before + 9.0 * share * 2.0 * added, 1e-9);
+        EXPECT_NEAR(row.femtofarads(), before + 9.0 * 2.0 * 1.5 * full.*part, 1e-9);
     }
+}
+
+TEST(NearbyMetal, LayersWithATableAndWithout)
+{
+    // The net's own layer without one: the strap over it doesn't matter, and
+    // M2, whose table there is no wire on, keeps the map in use.
+    Row row;
+    Model model = dense_model();
+    model.layers[2] = plain_model().layers[2];
+    model.layers[2].coupling_femtofarads = 0.07;
+    row.set(model);
+    const le::ShapeId strap = row.strap(row.layout, "M4", kOver);
+    ok(estimate(row.ctx, row.options));
+    EXPECT_NEAR(row.ground(), 9.0 * 0.11, 1e-9);
+    EXPECT_NEAR(row.coupling(), 9.0 * 0.07, 1e-9);
+    // And with one, where its neighbours have none.
+    model = dense_model();
+    for (const std::size_t i : {0, 1, 3, 4, 5, 6, 7})
+        model.layers[i] = plain_model().layers[i];
+    row.set(model);
+    row.updated();
+    EXPECT_NEAR(row.ground(), 9.0 * (0.11 + 0.1), 1e-9);
+    ok(row.session.write("edit").delete_shape(strap));
+    EXPECT_EQ(row.updated().updated, 1u);
+    EXPECT_NEAR(row.ground(), 9.0 * 0.11, 1e-9);
+}
+
+TEST(NearbyMetal, TablesThatDontFitTheLayers)
+{
+    Row row;
+    const auto refused = [&](const auto &change, const std::string &text) {
+        Model model = dense_model();
+        change(*model.layers[2].table);
+        row.set(model);
+        expect_error(estimate(row.ctx, row.options), "model dense's table for layer M3 " + text);
+    };
+    refused([](CapacitanceTable &table) { table = table_of({}, 0.11); }, "starts at a gap of 0.11 um, and wires on tracks next to each other are 0.1 um apart");
+    refused([](CapacitanceTable &table) { table = without_above(table); }, "has rows for above 0 alone, and the LEF has a layer above it");
+    refused([](CapacitanceTable &table) { std::erase_if(table.rows, [](const auto &row) { return row.below > 0.0; }); },
+            "has rows for below 0 alone, and the LEF has a layer below it");
+    const auto beyond = [](bool above) {
+        return [above](CapacitanceTable &table) {
+            for (CapacitanceTable::Row &row : table.rows)
+                if ((above ? row.above : row.below) == 0.0)
+                    (above ? row.above_2 : row.below_2) = 0.0;
+        };
+    };
+    refused(beyond(true), "has rows for above_2 0 alone, and the LEF has a second layer above it");
+    refused(beyond(false), "has rows for below_2 0 alone, and the LEF has a second layer below it");
+
+    // On M2 there is no second layer below, and on M8 none above. A layer
+    // that no wires go on can have any table.
+    Model model = dense_model();
+    beyond(false)(*model.layers[1].table);
+    model.layers[7].table = without_above(*model.layers[7].table);
+    model.layers[0].table = table_of({}, 5.0);
+    row.set(model);
+    row.options.max_layer = "M8";
+    ok(estimate(row.ctx, row.options));
+    // An update says so too, and the next one is right again.
+    Model wrong = model;
+    wrong.layers[2].table = table_of({}, 0.11);
+    row.set(wrong);
+    expect_error(rcx::update(row.ctx), "starts at a gap of");
+    row.set(model);
+    row.updated();
+}
+
+TEST(NearbyMetal, AnUpdateFollowsMetalTwoLayersAway)
+{
+    // M3's table says that M5 adds 0.06 fF where nothing on M4 hides it.
+    Row row;
+    Model model = dense_model();
+    CapacitanceTable &table = *model.layers[2].table;
+    for (CapacitanceTable::Row &near : table.rows)
+        if (near.above == 0.0)
+            near.above_2 = 0.0;
+    for (CapacitanceTable::Row far : std::vector(table.rows))
+        if (far.above == 0.0)
+        {
+            far.above_2 = 1.0;
+            far.femtofarads.ground += 0.06;
+            table.rows.push_back(far);
+        }
+    row.set(model);
+    ok(estimate(row.ctx, row.options));
+    const double alone = row.femtofarads();
+    const le::ShapeId strap = row.strap(row.layout, "M5", kOver);
+    EXPECT_EQ(row.updated().updated, 1u);
+    EXPECT_NEAR(row.femtofarads(), alone + 9.0 * 0.06, 1e-9);
+    const le::ShapeId between = row.strap(row.layout, "M4", kOver);
+    EXPECT_EQ(row.updated().updated, 1u);
+    EXPECT_NEAR(row.femtofarads(), alone + 9.0 * 0.1, 1e-9);
+    ok(row.session.write("edit").delete_shape(between));
+    row.updated();
+    ok(row.session.write("edit").delete_shape(strap));
+    EXPECT_EQ(row.updated().updated, 1u);
+    EXPECT_NEAR(row.femtofarads(), alone, 1e-9);
 }
 
 TEST(NearbyMetal, AnUpdateFollowsWiresThatTakePowersPlace)

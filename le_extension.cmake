@@ -3,6 +3,7 @@ le_add_extension(rcx
     # The core: no Tcl dependency. include/rcx/ is the public C++ API
     # (#include "rcx/estimate.hpp").
     CORE_SOURCES
+        src/capacitance_table.cpp
         src/estimate.cpp
         src/model.cpp
         src/nearby_metal.cpp
@@ -13,6 +14,7 @@ le_add_extension(rcx
     CORE_INCLUDE  include
     LINK          le::tbb
     TESTS
+        tests/unit/capacitance_table_test.cpp
         tests/unit/estimate_test.cpp
         tests/unit/model_test.cpp
         tests/unit/nearby_metal_test.cpp

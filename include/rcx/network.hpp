@@ -43,7 +43,7 @@ namespace rcx
     /// vertical part on the other, with a via wherever two layers meet and
     /// from each pin up to its wires. The same terminals always give the same
     /// nodes, resistors and capacitances, whatever their order.
-    /// `metal`, if there is any, adds to the wires' capacitance.
+    /// `metal` is needed for the wires on layers with a table.
     Network build_network(std::span<const Terminal> terminals, const Wires &wires, double max_segment_um, const NearbyMetal *metal = nullptr);
 
     /// @brief The wires of that network.

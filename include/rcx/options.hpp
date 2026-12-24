@@ -39,9 +39,9 @@ namespace rcx
         /// @brief The model's corner. Empty: the one called as the RcCorner
         /// written to, or the only one.
         std::string model_corner;
-        /// @brief A power grid that isn't drawn yet, for a model that depends
-        /// on nearby metal: each layer's straps, in place of the layout's own
-        /// special wiring on that layer.
+        /// @brief A power grid that isn't drawn yet, for a model with tables:
+        /// each layer's straps, in place of the layout's own special wiring on
+        /// that layer.
         std::vector<PowerLayer> power_layers;
         /// @brief Replace networks that something else made (such as SPEF),
         /// which are left alone otherwise.

@@ -22,8 +22,7 @@ namespace rcx
     bool NearbyMetal::matters(const Wires &wires)
     {
         for (std::uint32_t i = 0; i < wires.layers.size(); ++i)
-            if (const WireLayer &layer = wires.layers[i];
-                used(wires, i) && (layer.farads_beside > 0.0 || layer.farads_above > 0.0 || layer.farads_below > 0.0))
+            if (used(wires, i) && wires.layers[i].table)
                 return true;
         return false;
     }
@@ -39,20 +38,25 @@ namespace rcx
             lowest = std::min({lowest, pair.horizontal, pair.vertical});
             highest = std::max({highest, pair.horizontal, pair.vertical});
         }
+        // How many layers away a table looks.
+        std::uint32_t reach = 1;
+        for (std::uint32_t i = lowest; i <= highest; ++i)
+            if (const auto &table = wires.layers[i].table; used(wires, i) && table && (has(*table, Cover::ABOVE_2) || has(*table, Cover::BELOW_2)))
+                reach = 2;
         NearbyMetal metal;
-        metal.first_ = lowest > 0 ? lowest - 1 : 0;
-        for (std::uint32_t i = metal.first_; i <= std::min<std::size_t>(highest + 1, wires.layers.size() - 1); ++i)
+        metal.farads_ = 1e-15 / wires.dbu_per_um;
+        metal.first_ = lowest > reach ? lowest - reach : 0;
+        for (std::uint32_t i = metal.first_; i <= std::min<std::size_t>(highest + reach, wires.layers.size() - 1); ++i)
         {
             const WireLayer &wire = wires.layers[i];
             if (used(wires, i) && wire.pitch_um <= 0.0)
                 return std::unexpected(std::format("layer {} has no PITCH (update_layer -pitch), which the model needs to tell how full it is", wire.name));
-            const double per_step = 1.0 / (wires.dbu_per_um * kSteps);
             metal.layers_.push_back({.width = wire.width_um * wires.dbu_per_um,
                                      .pitch = wire.pitch_um * wires.dbu_per_um,
-                                     .beside = wire.farads_beside * per_step,
-                                     .above = wire.farads_above * per_step,
-                                     .below = wire.farads_below * per_step,
+                                     .table = std::nullopt,
                                      .horizontal = wire.direction == le::RoutingDirection::H});
+            if (used(wires, i) && wire.table)
+                metal.layers_.back().table.emplace(*wire.table, wire.width_um, wire.pitch_um);
         }
         metal.die_ = die;
         const double tracks = double(kTracks) * wires.layers[lowest].pitch_um * wires.dbu_per_um;
@@ -177,13 +181,25 @@ namespace rcx
         const Steps covered = steps(length * layer.width, fixed);
         if (started_)
         {
-            const std::uint32_t next = std::uint32_t(cells_per_layer());
-            if (beside != beside_[cell] && layer.beside > 0.0)
+            if (beside != beside_[cell] && layer.table)
                 mark(cell);
-            if (covered != covered_[cell] && at > 0 && layers_[at - 1].above > 0.0)
-                mark(cell - next);
-            if (covered != covered_[cell] && at + 1 < layers_.size() && layers_[at + 1].below > 0.0)
-                mark(cell + next);
+            // The wires that are so many layers up, and see this one as `cover`.
+            const auto reaches = [&](std::ptrdiff_t up, Cover cover) {
+                const std::ptrdiff_t to = std::ptrdiff_t(at) + up;
+                if (to >= 0 && to < std::ptrdiff_t(layers_.size()) && layers_[std::size_t(to)].table && layers_[std::size_t(to)].table->varies(cover))
+                    mark(std::uint32_t(std::int64_t(cell) + up * cells_per_layer()));
+            };
+            if (covered != covered_[cell])
+            {
+                reaches(-1, Cover::ABOVE);
+                reaches(1, Cover::BELOW);
+            }
+            // Whose metal it is matters on the next layers alone.
+            if (covered.all != covered_[cell].all)
+            {
+                reaches(-2, Cover::ABOVE_2);
+                reaches(2, Cover::BELOW_2);
+            }
         }
         beside_[cell] = beside;
         covered_[cell] = covered;
@@ -214,33 +230,34 @@ namespace rcx
     NearbyMetal::Share NearbyMetal::beside(std::uint32_t layer, le::Point at) const { return share(beside_, layer, at); }
     NearbyMetal::Share NearbyMetal::covered(std::uint32_t layer, le::Point at) const { return share(covered_, layer, at); }
 
-    NearbyMetal::Added NearbyMetal::added(const Span &span) const
+    NearbyMetal::Farads NearbyMetal::farads(const Span &span) const
     {
         const std::size_t at = slot(span.layer);
-        if (at == layers_.size())
+        if (at == layers_.size() || !layers_[at].table)
             return {};
-        // Whole numbers, so that a wire gives the same from either end.
-        struct Sum
-        {
-            std::int64_t signals = 0, power = 0;
-            void add(std::int64_t length, Steps steps)
-            {
-                signals += length * (steps.all - steps.power);
-                power += length * steps.power;
-            }
-        };
-        Sum beside, above, below;
-        const std::uint32_t next = std::uint32_t(cells_per_layer()), base = std::uint32_t(at) * next;
+        Farads sum;
+        // Always from the left or the bottom, so that a wire gives the same
+        // from either end.
         walk(span, [&](std::uint32_t cell, std::int64_t length) {
-            beside.add(length, beside_[base + cell]);
-            if (at + 1 < layers_.size())
-                above.add(length, covered_[base + next + cell]);
-            if (at > 0)
-                below.add(length, covered_[base - next + cell]);
+            const auto covered = [&](std::ptrdiff_t up) -> Steps {
+                const std::ptrdiff_t of = std::ptrdiff_t(at) + up;
+                return of >= 0 && of < std::ptrdiff_t(layers_.size()) ? covered_[std::size_t(of) * std::size_t(cells_per_layer()) + cell] : Steps{};
+            };
+            const Steps beside = beside_[at * std::size_t(cells_per_layer()) + cell], above = covered(1), below = covered(-1);
+            const Capacitance per_um = layers_[at].table->at({.beside = beside.all, .covers = {above.all, below.all, covered(2).all, covered(-2).all}});
+            const double farads = double(length) * farads_;
+            sum.ground += farads * per_um.ground;
+            // Each part is shared out as the metal that it goes to is.
+            const auto add = [&](double part, Steps steps) {
+                const double power = steps.all > 0 ? double(steps.power) / steps.all : 1.0;
+                sum.ground += farads * part * power;
+                sum.coupling += farads * part * (1.0 - power);
+            };
+            add(per_um.beside, beside);
+            add(per_um.over, above);
+            add(per_um.under, below);
         });
-        const Layer &layer = layers_[at];
-        return {.ground = double(beside.power) * layer.beside + double(above.power) * layer.above + double(below.power) * layer.below,
-                .coupling = double(beside.signals) * layer.beside + double(above.signals) * layer.above + double(below.signals) * layer.below};
+        return sum;
     }
 
     FixedMetal::FixedMetal(const NearbyMetal &grid)

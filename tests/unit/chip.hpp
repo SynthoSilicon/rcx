@@ -9,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <map>
 #include <string>
 #include <vector>
@@ -28,10 +29,38 @@ namespace rcx::test
             return std::move(*value);
     }
 
-    // The Chip's LEF values, and as much again and more from nearby metal: a
-    // micron of wire gets 0.2 fF from full tracks beside it, and 0.1 and
-    // 0.05 fF from covered layers above and below.
-    inline Model dense_model(const std::string &name = "dense")
+    // What a micron of wire has in fF: `ground` always, and more if all the
+    // tracks beside it are in use and the layers above and below are covered.
+    struct Near
+    {
+        double ground = 0.11, beside = 0.2, over = 0.1, under = 0.05;
+    };
+    // That, in proportion to each share, on tracks two widths apart: only a
+    // wire on the next track counts, at `gap`, and not the one at 3 x `gap`.
+    inline CapacitanceTable table_of(const Near &near, double gap)
+    {
+        CapacitanceTable table;
+        for (const double at : {gap, 2.0 * gap, CapacitanceTable::kNone})
+            for (const double above : {0.0, 1.0})
+                for (const double below : {0.0, 1.0})
+                    table.rows.push_back(
+                        {.gap_um = at,
+                         .above = above,
+                         .below = below,
+                         .femtofarads = {.ground = near.ground, .beside = at == gap ? near.beside : 0.0, .over = above * near.over, .under = below * near.under}});
+        return table;
+    }
+
+    // The parts of a table's capacitance, and one of them times `by`.
+    inline constexpr std::array kParts{&Capacitance::ground, &Capacitance::beside, &Capacitance::over, &Capacitance::under};
+    inline void scale(CapacitanceTable &table, double Capacitance::*part, double by)
+    {
+        for (CapacitanceTable::Row &row : table.rows)
+            row.femtofarads.*part *= by;
+    }
+
+    // The Chip's LEF values, and as much again and more from nearby metal.
+    inline Model dense_model(const std::string &name = "dense", const Near &near = {})
     {
         Model model{.name = name, .layers = {}, .vias = {}, .corners = {}};
         for (int i = 1; i <= 8; ++i)
@@ -40,12 +69,21 @@ namespace rcx::test
             model.layers.push_back({.name = "M" + std::to_string(i),
                                     .width_um = wide ? 0.2 : 0.1,
                                     .ohms = wide ? 0.25 : i >= 4 ? 1.0 : 2.0,
-                                    .ground_femtofarads = 0.11,
-                                    .beside_femtofarads = 0.2,
-                                    .above_femtofarads = 0.1,
-                                    .below_femtofarads = 0.05});
+                                    .table = table_of(near, wide ? 0.2 : 0.1)});
             if (i > 1)
                 model.vias.push_back({.name = "V" + std::to_string(i - 1), .ohms = 5.0});
+        }
+        return model;
+    }
+
+    // The same with no tables: the LEF's values alone.
+    inline Model plain_model(const std::string &name = "plain")
+    {
+        Model model = dense_model(name);
+        for (ModelLayer &layer : model.layers)
+        {
+            layer.table.reset();
+            layer.ground_femtofarads = 0.11;
         }
         return model;
     }

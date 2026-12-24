@@ -133,8 +133,8 @@ proc rcx::_run_block {what block end} {
 # Carries out a command of an rcx_model block, called from its own proc.
 # `kind` is what it adds, by the name that starts its arguments, or `units`.
 # A flag whose default is empty has to be given, except in a corner's block,
-# where what is left out is as in the model.
-proc rcx::_model_command {command kind arguments defaults} {
+# where what is left out is as in the model, and those in `optional`.
+proc rcx::_model_command {command kind arguments defaults {optional {}}} {
     set values {}
     if {$kind ne "units"} {
         set arguments [lassign $arguments name]
@@ -145,12 +145,16 @@ proc rcx::_model_command {command kind arguments defaults} {
         lappend values [rcx::_name [expr {$kind eq "corner" ? "rc_corner" : "layer"}] $name]
     }
     dict for {flag value} [rcx::_options $command $arguments $defaults] {
-        if {$value eq "" && $flag ni $arguments && $kind in {layer via} && [rcx_in_corner_cmd]} {
+        if {$value eq "" && $flag ni $arguments && ($flag in $optional || ($kind in {layer via} && [rcx_in_corner_cmd]))} {
             lappend values ""
             continue
         }
         if {$value eq ""} {
             error "$command: needs $flag"
+        }
+        if {$flag eq "-table"} {
+            lappend values $value
+            continue
         }
         if {$kind ne "units" && ![rcx::_is_number $value]} {
             error "$command: $flag takes a number, got \"$value\""
@@ -186,7 +190,7 @@ register_command_help rcx_estimate \
         {-min_layer {type str required 0 description {The lowest routing layer to put wires on (default: the second)}}}
         {-max_layer {type str required 0 description {The highest routing layer to put wires on (default: the third from the top, as the top two are taken to be for power, or the top one of four or fewer)}}}
         {-pair_lengths {type str required 0 description {Wires go on pairs of layers, one horizontal and one vertical. A branch of a net's tree this long, in microns, or longer goes on the next pair up: a rising list, one length for each pair after the first (default {15 120})}}}
-        {-power_layers {type str required 0 description {A power grid that isn't drawn yet, for a model that depends on nearby metal: {layer width pitch} for each of its layers, in microns, where pitch is from one strap to the next, power or ground. On those layers it takes the place of the layout's special wiring (default: none, only what is drawn)}}}
+        {-power_layers {type str required 0 description {A power grid that isn't drawn yet, for a model whose layers have tables: {layer width pitch} for each of its layers, in microns, where pitch is from one strap to the next, power or ground. On those layers it takes the place of the layout's special wiring (default: none, only what is drawn)}}}
         {-max_segment {type double required 0 description {Split wires into resistors no longer than this, in microns, 1 or more (default 50)}}}
         {-replace {type flag required 0 description {Also replace RC that came from something else, such as SPEF}}}
         {-help {type flag required 0 description {Show this usage message and return immediately}}}
@@ -264,23 +268,20 @@ register_command_help rcx_units \
 
 proc rcx_layer {args} {
     rcx::_help rcx_layer $args
-    # What may be left out is 0 in the model, and the model's in a corner's block.
-    set none [expr {[rcx_in_corner_cmd] ? "" : 0}]
-    rcx::_model_command rcx_layer layer $args [list -width {} -resistance {} -ground_capacitance {} -coupling_capacitance {} \
-        -beside_capacitance $none -above_capacitance $none -below_capacitance $none]
+    # The C++ says which of the capacitances are needed.
+    rcx::_model_command rcx_layer layer $args {-width {} -resistance {} -ground_capacitance {} -coupling_capacitance {} -table {}} \
+        {-ground_capacitance -coupling_capacitance -table}
 }
 register_command_help rcx_layer \
-    "rcx_layer \[-help\] <name> -width <length> -resistance <value> -ground_capacitance <value> -coupling_capacitance <value> \[-beside_capacitance <value>\] \[-above_capacitance <value>\] \[-below_capacitance <value>\] - Gives a model the R and C of a routing layer's wires" \
-    "In an rcx_model block: the resistance and capacitance of a routing layer's wires, for each unit of their length. All of a wire's capacitance is the sum of the two, in typical surroundings. Or they are those of a wire with no other near it, and the last three say what metal beside, above and below it adds: then an estimate looks at the other nets' wires and the power grid around each wire. In an rcx_corner block: the values at that corner, where any may be left out." \
+    "rcx_layer \[-help\] <name> -width <length> -resistance <value> (-table <table> | -ground_capacitance <value> -coupling_capacitance <value>) - Gives a model the R and C of a routing layer's wires" \
+    "In an rcx_model block: the resistance and capacitance of a routing layer's wires, for each unit of their length. The capacitance is either a table, by the metal around a wire, or two values for typical surroundings. With a table, an estimate looks at the other nets' wires and the power grid around each wire. In an rcx_corner block: the values at that corner, where any may be left out." \
     {
         {<name> {type str required 1 description {The routing layer, as the LEF calls it}}}
         {-width {type double required 1 description {The width of the wires that the values are for. An estimate checks that it's the layer's WIDTH in the LEF}}}
         {-resistance {type double required 1 description {Resistance per unit of length, not per square}}}
-        {-ground_capacitance {type double required 1 description {Capacitance per unit of length to what doesn't switch, such as the substrate and the power grid: what SPEF gives to ground. 0 or more}}}
-        {-coupling_capacitance {type double required 1 description {Capacitance per unit of length to other signals' wires, all together: what SPEF gives between two nets. 0 or more, and usually 0 with any of the next three}}}
-        {-beside_capacitance {type double required 0 description {Added per unit of length if all the tracks beside the wire are in use, and less in proportion: as coupling for signals' wires, and to ground for the power grid (default 0)}}}
-        {-above_capacitance {type double required 0 description {Added in the same way if the layer above is covered with metal (default 0)}}}
-        {-below_capacitance {type double required 0 description {Added in the same way if the layer below is covered with metal (default 0)}}}
+        {-table {type str required 0 description {A line of column names, then a line for each row. gap is the distance to the wires beside, or none; above and below are how much of the next layers is covered, from 0 to 1; ground, beside, over and under are the capacitance per unit of length to each of these. above_2 and below_2 are the layers after the next ones, if they matter}}}
+        {-ground_capacitance {type double required 0 description {Without a table: capacitance per unit of length to what doesn't switch, such as the substrate and the power grid, which is what SPEF gives to ground. 0 or more}}}
+        {-coupling_capacitance {type double required 0 description {Without a table: capacitance per unit of length to other signals' wires, all together, which is what SPEF gives between two nets. 0 or more}}}
         {-help {type flag required 0 description {Show this usage message and return immediately}}}
     }
 

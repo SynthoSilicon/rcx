@@ -100,15 +100,13 @@ TEST(Model, RefusesWrongValues)
         layer.coupling_femtofarads = wrong;
         expect_error(add_layer(model, layer), "its coupling capacitance must be a number of 0 or more");
     }
-    for (double ModelLayer::*value : {&ModelLayer::beside_femtofarads, &ModelLayer::above_femtofarads, &ModelLayer::below_femtofarads})
-        for (const double wrong : {-1.0, inf, nan})
-        {
-            ModelLayer layer = good;
-            layer.*value = wrong;
-            expect_error(add_layer(model, layer), "adds must be a number of 0 or more");
-            layer.*value = 200.0;
-            expect_error(add_layer(model, layer), "check the unit");
-        }
+    // A table, or two values: not both.
+    ModelLayer both = good;
+    both.table = table_of({}, 0.1);
+    expect_error(add_layer(model, both), "it has a table, and a capacitance apart from it");
+    both.ground_femtofarads = both.coupling_femtofarads = 0.0;
+    both.table->rows.pop_back();
+    expect_error(add_layer(model, both), "its table has no row for gap none, above 1, below 1");
     // 0.2 pF or 0.2 aF a micron in all: the wrong unit. So is none.
     for (const auto &[ground, coupling] : {std::pair{100.0, 100.0}, {0.1, 200.0}, {0.0001, 0.0001}, {0.0, 0.0}})
         expect_error(add_layer(model, {.name = "M1", .width_um = 0.1, .ohms = 2.0, .ground_femtofarads = ground, .coupling_femtofarads = coupling}),
@@ -153,6 +151,16 @@ TEST(Model, RefusesWrongValuesOfACorner)
     ok(add_layer(model, corner, layer));
     ok(add_via(model, corner, via));
     expect_error(add_layer(model, corner, layer), "corner c has layer M3 already");
+    // A table if the model has one, and only then.
+    ModelCorner other{.name = "o"};
+    const Model dense = dense_model();
+    expect_error(add_layer(dense, other, layer), "it has a table in the model, so it needs one here too");
+    expect_error(add_layer(model, other, dense.layers[2]), "it has no table in the model, so it can't have one here");
+    ModelLayer wide = dense.layers[2];
+    wide.table->rows[0].above = 2.0;
+    expect_error(add_layer(dense, other, wide), "above is a share from 0 to 1, not 2");
+    EXPECT_TRUE(other.layers.empty());
+    ok(add_layer(dense, other, dense.layers[2]));
     expect_error(add_via(model, corner, via), "corner c has via V2 already");
 
     // The same for one that is filled in by hand.
@@ -527,6 +535,39 @@ TEST(Model, WritesWhatMakesItAgain)
     rcx_corner own -resistance_scale 1.1 -capacitance_scale 1 {
         rcx_layer M\{1 -width 0.30000000000000004 -resistance 0.5 -ground_capacitance 0.12345678901234568 -coupling_capacitance 0.1
         rcx_via V\;1 -resistance 1e-09 -capacitance 0
+    }
+}
+)");
+}
+
+TEST(Model, WritesATableThatMakesItAgain)
+{
+    // The text is read again in tests/tcl/rcx_test.tcl.
+    Model model{.name = "m", .layers = {}, .vias = {}, .corners = {}};
+    CapacitanceTable table;
+    for (const double gap : {CapacitanceTable::kNone, 0.1})
+        for (const double above : {1.0, 0.0})
+            table.rows.push_back({.gap_um = gap, .above = above, .femtofarads = {.ground = 0.1, .beside = gap == 0.1 ? 0.05 : 0.0, .over = above / 8.0}});
+    ok(add_layer(model, {.name = "M1", .width_um = 0.1, .ohms = 2.0, .table = table}));
+    ok(add_corner(model, {.name = "own", .layers = model.layers}));
+    scale(*model.corners[0].layers[0].table, &Capacitance::ground, 2.0);
+    EXPECT_EQ(to_tcl(model), R"(rcx_model m {
+    rcx_units -length um -resistance ohm -capacitance fF
+    rcx_layer M1 -width 0.1 -resistance 2 -table {
+        gap   above  below  ground  beside  over   under
+        0.1   0      0      0.1     0.05    0      0
+        0.1   1      0      0.1     0.05    0.125  0
+        none  0      0      0.1     0       0      0
+        none  1      0      0.1     0       0.125  0
+    }
+    rcx_corner own -resistance_scale 1 -capacitance_scale 1 {
+        rcx_layer M1 -width 0.1 -resistance 2 -table {
+            gap   above  below  ground  beside  over   under
+            0.1   0      0      0.2     0.05    0      0
+            0.1   1      0      0.2     0.05    0.125  0
+            none  0      0      0.2     0       0      0
+            none  1      0      0.2     0       0.125  0
+        }
     }
 }
 )");

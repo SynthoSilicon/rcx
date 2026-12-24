@@ -15,10 +15,6 @@ namespace rcx
             std::map<std::string, Model> by_name;
         };
 
-        // A wire's capacitance per micron hardly depends on the process: it's
-        // 0.05 to 0.5 fF. Far from it, the unit is wrong.
-        constexpr double kLeastFemtofarads = 0.001, kMostFemtofarads = 10.0;
-
         std::expected<void, std::string> check_value(const char *what, double value, bool zero = false)
         {
             if (std::isfinite(value) && (value > 0.0 || (zero && value == 0.0)))
@@ -45,21 +41,23 @@ namespace rcx
             return {};
         }
 
-        std::expected<void, std::string> check_values(const ModelLayer &layer)
+        // Puts the rows of its table in order too.
+        std::expected<void, std::string> check_values(ModelLayer &layer)
         {
             return check_value("its width", layer.width_um)
                 .and_then([&] { return check_value("its resistance", layer.ohms); })
                 .and_then([&] { return check_value("its ground capacitance", layer.ground_femtofarads, true); })
                 .and_then([&] { return check_value("its coupling capacitance", layer.coupling_femtofarads, true); })
-                .and_then([&] { return check_value("what metal beside it adds", layer.beside_femtofarads, true); })
-                .and_then([&] { return check_value("what metal above it adds", layer.above_femtofarads, true); })
-                .and_then([&] { return check_value("what metal below it adds", layer.below_femtofarads, true); })
                 .and_then([&]() -> std::expected<void, std::string> {
-                    const double alone = layer.ground_femtofarads + layer.coupling_femtofarads;
-                    const double most = alone + layer.beside_femtofarads + layer.above_femtofarads + layer.below_femtofarads;
-                    if (alone < kLeastFemtofarads || most > kMostFemtofarads)
-                        return std::unexpected(std::format("its capacitance is {:g} fF per micron in all, where wires have about 0.05 to 0.5: check the unit",
-                                                           alone < kLeastFemtofarads ? alone : most));
+                    const double total = layer.ground_femtofarads + layer.coupling_femtofarads;
+                    if (!layer.table)
+                        return check_wire_capacitance(total).transform_error([](const std::string &error) { return "its capacitance " + error; });
+                    if (total > 0.0)
+                        return std::unexpected("it has a table, and a capacitance apart from it");
+                    auto table = checked(std::move(*layer.table));
+                    if (!table)
+                        return std::unexpected(table.error());
+                    layer.table = std::move(*table);
                     return {};
                 });
         }
@@ -148,6 +146,9 @@ namespace rcx
             .and_then([&]() -> std::expected<void, std::string> {
                 if (std::abs(layer.width_um - known->width_um) > 1e-6 * known->width_um)
                     return std::unexpected(std::format("its width is {:g} um, and {:g} um in the model", layer.width_um, known->width_um));
+                if (layer.table.has_value() != known->table.has_value())
+                    return std::unexpected(known->table ? "it has a table in the model, so it needs one here too"
+                                                        : "it has no table in the model, so it can't have one here");
                 corner.layers.push_back(std::move(layer));
                 return {};
             });
@@ -168,9 +169,10 @@ namespace rcx
             layer.ohms *= corner->resistance_scale;
             layer.ground_femtofarads *= corner->capacitance_scale;
             layer.coupling_femtofarads *= corner->capacitance_scale;
-            layer.beside_femtofarads *= corner->capacitance_scale;
-            layer.above_femtofarads *= corner->capacitance_scale;
-            layer.below_femtofarads *= corner->capacitance_scale;
+            if (layer.table)
+                for (CapacitanceTable::Row &row : layer.table->rows)
+                    for (double Capacitance::*part : {&Capacitance::ground, &Capacitance::beside, &Capacitance::over, &Capacitance::under})
+                        row.femtofarads.*part *= corner->capacitance_scale;
         });
     }
 
@@ -222,19 +224,14 @@ namespace rcx
         // {} writes the shortest number that reads back as the same double.
         // The units are those the values are kept in, so that none is scaled.
         std::string text = std::format("rcx_model {} {{\n    rcx_units -length um -resistance ohm -capacitance fF\n", word(model.name));
-        // In a corner's block, what is left out is the model's.
-        const auto near = [](const ModelLayer &layer) {
-            return layer.beside_femtofarads > 0.0 || layer.above_femtofarads > 0.0 || layer.below_femtofarads > 0.0;
-        };
-        const auto add_rows = [&](const auto &owner, const char *indent) {
+        const auto add_rows = [&](const auto &owner, const std::string &indent) {
             for (const ModelLayer &layer : owner.layers)
             {
-                text += std::format("{}rcx_layer {} -width {} -resistance {} -ground_capacitance {} -coupling_capacitance {}", indent, word(layer.name),
-                                    layer.width_um, layer.ohms, layer.ground_femtofarads, layer.coupling_femtofarads);
-                if (near(layer) || near(*find(model.layers, layer.name)))
-                    text += std::format(" -beside_capacitance {} -above_capacitance {} -below_capacitance {}", layer.beside_femtofarads,
-                                        layer.above_femtofarads, layer.below_femtofarads);
-                text += '\n';
+                text += std::format("{}rcx_layer {} -width {} -resistance {}", indent, word(layer.name), layer.width_um, layer.ohms);
+                if (layer.table)
+                    text += std::format(" -table {{\n{}{}}}\n", to_text(*layer.table, indent + "    "), indent);
+                else
+                    text += std::format(" -ground_capacitance {} -coupling_capacitance {}\n", layer.ground_femtofarads, layer.coupling_femtofarads);
             }
             for (const ModelVia &via : owner.vias)
                 text += std::format("{}rcx_via {} -resistance {} -capacitance {}\n", indent, word(via.name), via.ohms, via.femtofarads);

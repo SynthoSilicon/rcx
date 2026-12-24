@@ -29,10 +29,9 @@ namespace rcx
         /// tells apart: the LEF's is all to ground.
         double ground_farads = 0.0;
         double coupling_farads = 0.0;
-        /// @brief What nearby metal adds to them, which only a model says: if
-        /// all the tracks beside a wire were in use, and if the layer above or
-        /// below it were covered. See NearbyMetal.
-        double farads_beside = 0.0, farads_above = 0.0, farads_below = 0.0;
+        /// @brief In place of those two, from a model that says what they are by
+        /// the metal around a wire. See NearbyMetal.
+        std::optional<CapacitanceTable> table = std::nullopt;
 
         friend bool operator==(const WireLayer &, const WireLayer &) = default;
     };
