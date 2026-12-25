@@ -1031,9 +1031,14 @@ static void random_edits(bool metal)
                     break;
                 case 13:
                     straps = {};
-                    for (const le::ShapeId id : chip.session.read().root().get_shape_ids())
-                        if (chip.session.read().root().get_shape(id)->route().valid())
-                            straps.push_back(id);
+                    {
+                        // One view: in C++23 one made in the loop's head
+                        // stays open for all of the loop.
+                        const le::ReadView view = chip.session.read();
+                        for (const le::ShapeId id : view.root().get_shape_ids())
+                            if (view.root().get_shape(id)->route().valid())
+                                straps.push_back(id);
+                    }
                     if (straps.empty())
                         break;
                     if (const le::ShapeId id = straps[below(straps.size())]; below(2))
