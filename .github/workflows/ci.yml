@@ -45,7 +45,7 @@ jobs:
             build-essential cmake bison swig tcl-dev libreadline-dev \
             libboost-dev libtbb-dev zlib1g-dev libgl-dev \
             libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
-            python3-venv ccache
+            python3-venv ccache clang-19
 
       - name: Install le
         run: pipx install "$LE_WHEEL"
@@ -69,6 +69,26 @@ jobs:
 
       - name: Test
         run: le test rcx
+
+      # The build above is GCC's, and only the nightly coverage job builds with
+      # Clang: this says before merging what Clang wouldn't compile.
+      - name: Check rcx's sources with Clang
+        run: |
+          python3 - <<'EOF'
+          import json, os, re, subprocess, sys
+          from concurrent.futures import ThreadPoolExecutor
+
+          def check(entry):
+              flags = re.sub(r"^.*?\s(?=-)", "", entry["command"])  # all but the compiler, and any ccache
+              return subprocess.run("clang++-19 -fsyntax-only " + flags, shell=True, cwd=entry["directory"]).returncode
+
+          with open(".le/build/compile_commands.json") as commands:
+              entries = [e for e in json.load(commands) if not os.path.relpath(e["file"]).startswith(("../", ".le/"))]
+          with ThreadPoolExecutor(4) as pool:
+              failed = sum(code != 0 for code in pool.map(check, entries))
+          print(f"{failed} of {len(entries)} files failed")
+          sys.exit(failed > 0 or not entries)
+          EOF
 
   # Line and branch coverage of rcx's own code by its tests, nightly or on
   # demand: a table on the run's summary page, the full report as an artifact.
