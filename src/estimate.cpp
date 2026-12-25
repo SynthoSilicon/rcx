@@ -131,10 +131,10 @@ namespace rcx
             std::unordered_map<Index, std::vector<Piece>> changed_;
         };
 
-        // One estimate and what it needs to be brought up to date. Everything
-        // saved here comes from the database at change log sequence `sequence`:
-        //  - `wires` from the Technology, its Layers and Vias, `options`, and
-        //    the model it names;
+        // What an estimate needs to be brought up to date. Everything here
+        // comes from the database at change log sequence `sequence`:
+        //  - `wires` from the Technology, its Layers and Vias, the
+        //    estimate's options, and the model they name;
         //  - `pins` from the Placements, the cells' and blocks' Abstracts and
         //    Layouts, the physical ports, and the netlist's leaves;
         //  - `metal` from the top Layout's die area, the special wiring of it
@@ -143,6 +143,27 @@ namespace rcx
         //  - `pieces`, each net's wires in `metal`, from `pins` and `wires`;
         //  - `networks` from the corner's NetParasitics.
         // Planner::find_changes() says how each kind of change reaches them.
+        // Not nested in Estimate: a nested struct's default member values
+        // aren't known until the outer one is complete, so Clang finds that
+        // an optional of it there can't be constructed.
+        struct Saved
+        {
+            std::uint64_t sequence = 0;
+            // The connectivity whose indices these are, at `version`. A
+            // rebuilt one is another object, and may have the same
+            // version. Never a shared_ptr: that makes every edit copy it.
+            std::weak_ptr<const Flat> connectivity;
+            std::uint64_t version = 0;
+            le::LayoutId layout;
+            Wires wires;
+            std::optional<PlacedPins> pins;
+            std::optional<NearbyMetal> metal;
+            NetPieces pieces;
+            std::vector<le::NetParasiticsId> networks; // by net
+            std::unordered_map<le::NetParasiticsId, Index> network_nets;
+        };
+
+        // One estimate, and what it was made with.
         struct Estimate
         {
             Options options;
@@ -154,22 +175,6 @@ namespace rcx
             std::uint64_t seen = 0;
             std::string design_name, corner_name;
 
-            struct Saved
-            {
-                std::uint64_t sequence = 0;
-                // The connectivity whose indices these are, at `version`. A
-                // rebuilt one is another object, and may have the same
-                // version. Never a shared_ptr: that makes every edit copy it.
-                std::weak_ptr<const Flat> connectivity;
-                std::uint64_t version = 0;
-                le::LayoutId layout;
-                Wires wires;
-                std::optional<PlacedPins> pins;
-                std::optional<NearbyMetal> metal;
-                NetPieces pieces;
-                std::vector<le::NetParasiticsId> networks; // by net
-                std::unordered_map<le::NetParasiticsId, Index> network_nets;
-            };
             std::optional<Saved> saved;
         };
 
@@ -372,7 +377,7 @@ namespace rcx
                     changes.nets.resize(flat_.nets().size());
                     std::ranges::iota(changes.nets, Index(0));
                 }
-                Estimate::Saved &saved = *estimate_.saved;
+                Saved &saved = *estimate_.saved;
                 std::ranges::sort(changes.nets);
                 changes.nets.erase(std::ranges::unique(changes.nets).begin(), changes.nets.end());
                 if (saved.metal && !changes.all)
@@ -399,7 +404,7 @@ namespace rcx
                     return std::unexpected(wires.error());
                 if (const auto started = start_again(std::move(*wires)); !started)
                     return std::unexpected(started.error());
-                const Estimate::Saved &saved = *estimate_.saved;
+                const Saved &saved = *estimate_.saved;
                 const NearbyMetal *metal = saved.metal ? &*saved.metal : nullptr;
                 std::vector<Wanted::Kind> kinds(flat_.nets().size());
                 std::vector<NetParts> all(kinds.size());
@@ -433,7 +438,7 @@ namespace rcx
                 const Changes everything{.all = true, .fixed_metal = true, .nets = {}};
                 if (!estimate_.saved)
                     return everything;
-                Estimate::Saved &saved = *estimate_.saved;
+                Saved &saved = *estimate_.saved;
                 const le::ChangeLog &log = root_.change_log();
                 const bool same_connectivity = !saved.connectivity.owner_before(connectivity_) && !connectivity_.owner_before(saved.connectivity);
                 if (!same_connectivity || !log.covers(saved.sequence) || saved.wires != wires)
@@ -472,7 +477,7 @@ namespace rcx
             // What one change reaches. False: everything.
             bool apply(const le::ChangeLogEntry &entry, Changes &changes, std::vector<Index> &leaves, bool &ports)
             {
-                Estimate::Saved &saved = *estimate_.saved;
+                Saved &saved = *estimate_.saved;
                 const bool bulk = entry.op == le::ChangeOp::BULK;
                 switch (entry.klass)
                 {
@@ -534,7 +539,7 @@ namespace rcx
             // A NetParasitics that something else changed, or undo did.
             bool network_changed(le::NetParasiticsId id, std::vector<Index> &nets)
             {
-                Estimate::Saved &saved = *estimate_.saved;
+                Saved &saved = *estimate_.saved;
                 if (const auto it = saved.network_nets.find(id); it != saved.network_nets.end())
                 {
                     nets.push_back(it->second);
@@ -579,7 +584,7 @@ namespace rcx
             // its place.
             FixedMetal fixed_metal() const
             {
-                const Estimate::Saved &saved = *estimate_.saved;
+                const Saved &saved = *estimate_.saved;
                 FixedMetal metal(*saved.metal);
                 std::unordered_map<le::LayerId, std::uint32_t> layers;
                 for (std::uint32_t layer = 0; layer < saved.wires.layers.size(); ++layer)
@@ -656,7 +661,7 @@ namespace rcx
             // The wires a net's network has, whoever's network it keeps.
             std::vector<NearbyMetal::Piece> pieces_of(Index net) const
             {
-                const Estimate::Saved &saved = *estimate_.saved;
+                const Saved &saved = *estimate_.saved;
                 const Members found = members_of(root_, flat_, *saved.pins, net);
                 if (found.kind != Wanted::Kind::NETWORK)
                     return {};
@@ -667,7 +672,7 @@ namespace rcx
             // capacitance it changes.
             void update_metal(Changes &changes)
             {
-                Estimate::Saved &saved = *estimate_.saved;
+                Saved &saved = *estimate_.saved;
                 std::vector<std::vector<NearbyMetal::Piece>> pieces(changes.nets.size());
                 in_parallel(pieces.size(), [&](std::size_t i) { pieces[i] = pieces_of(changes.nets[i]); });
                 for (std::size_t i = 0; i < pieces.size(); ++i)
@@ -689,7 +694,7 @@ namespace rcx
 
             std::expected<void, std::string> start_metal()
             {
-                Estimate::Saved &saved = *estimate_.saved;
+                Saved &saved = *estimate_.saved;
                 auto metal = NearbyMetal::make(saved.pins->die(view_).value_or(le::Rect{}), saved.wires);
                 if (!metal)
                     return std::unexpected(metal.error());
@@ -706,7 +711,7 @@ namespace rcx
 
             std::expected<void, std::string> start_again(Wires wires)
             {
-                Estimate::Saved &saved = estimate_.saved.emplace();
+                Saved &saved = estimate_.saved.emplace();
                 saved.connectivity = connectivity_;
                 saved.layout = root_.get_design_layout(estimate_.design);
                 saved.wires = std::move(wires);
@@ -749,7 +754,7 @@ namespace rcx
             // Compares what each net has with what it should.
             void decide(const std::vector<Index> &nets)
             {
-                const Estimate::Saved &saved = *estimate_.saved;
+                const Saved &saved = *estimate_.saved;
                 std::vector<Wanted> wanted(nets.size());
                 in_parallel(nets.size(), [&](std::size_t i) {
                     wanted[i] = want(root_, flat_, *saved.pins, saved.wires, saved.metal ? &*saved.metal : nullptr, estimate_.options, estimate_.corner, nets[i]);
@@ -823,7 +828,7 @@ namespace rcx
         // as the plan was made from, but for other estimates' networks.
         std::expected<void, std::string> write(le::ext::WriteView &view, Estimate &estimate, Plan &plan, auto &keep_up)
         {
-            Estimate::Saved &saved = *estimate.saved;
+            Saved &saved = *estimate.saved;
             const auto forget = [&](Index net, le::NetParasiticsId id) {
                 saved.network_nets.erase(id);
                 if (saved.networks[net] == id)
