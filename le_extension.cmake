@@ -6,6 +6,7 @@ le_add_extension(rcx
         src/capacitance_table.cpp
         src/error_report.cpp
         src/estimate.cpp
+        src/global_routes.cpp
         src/model.cpp
         src/nearby_metal.cpp
         src/network.cpp
@@ -16,6 +17,7 @@ le_add_extension(rcx
         src/source_file.cpp
         src/steiner.cpp
         src/test_layout.cpp
+        src/topology.cpp
         src/wires.cpp
     CORE_INCLUDE  include
     LINK          le::tbb
@@ -23,6 +25,7 @@ le_add_extension(rcx
         tests/unit/capacitance_table_test.cpp
         tests/unit/error_report_test.cpp
         tests/unit/estimate_test.cpp
+        tests/unit/global_routes_test.cpp
         tests/unit/model_test.cpp
         tests/unit/nearby_metal_test.cpp
         tests/unit/network_test.cpp
@@ -33,6 +36,7 @@ le_add_extension(rcx
         tests/unit/source_file_test.cpp
         tests/unit/steiner_test.cpp
         tests/unit/test_layout_test.cpp
+        tests/unit/topology_test.cpp
         tests/unit/update_test.cpp
         tests/unit/wires_test.cpp
     # Tcl commands: SWIG declarations, and their C++ (linked into le_tcl only).

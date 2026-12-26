@@ -117,6 +117,59 @@ TEST(RoutedNets, TheEstimatesPartsAreWhatAnEstimateHas)
     EXPECT_EQ(parts[2].first, 9u);
 }
 
+TEST(RoutedNets, FromGlobalRoutes)
+{
+    // Those with one alone, whose estimates by way of SPEF are what was
+    // extracted.
+    Finished chip(plain_model("m"));
+    const le::NetId n = chip.session.read().root().get_net_by_name(chip.schematic, "n");
+    chip.route(n, {.wires = {{1, {1500, 1000}, {5000, 1000}}, {4, {5000, 1000}, {5000, 5000}}, {5, {5000, 5000}, {10500, 5000}}, {4, {10500, 5000}, {10500, 1000}}},
+                   .vias = {{1, 4, {5000, 1000}}, {4, 5, {5000, 5000}}, {4, 5, {10500, 5000}}}});
+    ok(estimate(chip.ctx, {.corner = "own", .model = "m"}));
+    ok(chip.session.write("edit").write_spef(chip.spef));
+    ok(chip.session.write("edit").read_spef(chip.spef, {.corner = "typ"}));
+    const RoutedNets nets = ok(routed_nets(chip.ctx, kOptions));
+    EXPECT_TRUE(nets.from_routes);
+    EXPECT_EQ(nets.routers, std::vector<std::string>{"router"});
+    EXPECT_EQ(nets.unrouted, 2u);
+    EXPECT_EQ(nets.not_extracted + nets.unplaced, 0u);
+    // M1 is the route's alone. Lengths are still in tracks of M2.
+    EXPECT_EQ(nets.wire_layers, (std::vector<std::uint32_t>{0, 1, 2, 3, 4}));
+    EXPECT_EQ(nets.track_layer, 1u);
+    ASSERT_EQ(nets.nets.size(), 1u);
+    const RoutedNet &net = nets.nets.front();
+    const NetRc whole = estimated(net, {});
+    EXPECT_NEAR(whole.ohms, net.extracted.ohms, 1e-4 * whole.ohms);
+    EXPECT_NEAR(whole.ground_femtofarads, net.extracted.ground_femtofarads, 1e-4 * whole.ground_femtofarads);
+    EXPECT_NEAR(net.length_um, 3.5 + 4.0 + 5.5 + 4.0, 1e-9);
+    std::stringstream file;
+    write_routed_nets(nets, file);
+    EXPECT_EQ(ok(read_routed_nets(file)).unrouted, 2u);
+
+    // The factors aren't in the parts, of either kind.
+    Model model = plain_model("m");
+    ok(add_route_factors(model, {.name = "M5", .resistance = 3.0}, Wiring::GLOBAL_ROUTE));
+    ok(add_route_factors(model, {.name = "M5", .resistance = 2.0}));
+    chip.set(model);
+    EXPECT_EQ(ok(routed_nets(chip.ctx, kOptions)), nets);
+
+    // Without them, all three.
+    Options trees = kOptions;
+    trees.ignore_global_routes = true;
+    const RoutedNets all = ok(routed_nets(chip.ctx, trees));
+    EXPECT_FALSE(all.from_routes);
+    EXPECT_TRUE(all.routers.empty());
+    EXPECT_EQ(all.nets.size(), 3u);
+    EXPECT_EQ(all.options, "");
+
+    // One that is wrong says which net's it is.
+    {
+        const auto id = chip.session.read().root().get_layout_global_routes(chip.layout).front();
+        ok(chip.session.write("edit").update_global_route(id, {.via_cuts = std::vector<unsigned>{1, 0, 1}}));
+    }
+    expect_error(routed_nets(chip.ctx, kOptions), "the global route of net n can't be used");
+}
+
 TEST(RoutedNets, WithNearbyMetalToo)
 {
     Finished chip;
@@ -266,6 +319,7 @@ namespace
                 .model_sum = "0123456789abcdef",
                 .options = "-min_layer M3 -pair_lengths {10 20.5}",
                 .track_um = 0.19,
+                .track_layer = 1,
                 .layers = {"M 1", "M2", "M3"},
                 .vias = {{"V1"}, {"V2", "V2%B"}},
                 .wire_layers = {1, 2},
@@ -298,6 +352,20 @@ TEST(RoutedNets, AFileMakesThemAgain)
     const RoutedNets nets = ok(routed_nets(chip.ctx, kOptions)), read = ok(read_text(text_of(nets)));
     EXPECT_NEAR(read.nets[0].extracted.ground_femtofarads, 1.23457, 1e-12);
     EXPECT_EQ(ok(read_text(text_of(read))), read);
+}
+
+TEST(RoutedNets, AFileOfGlobalRoutes)
+{
+    RoutedNets nets = some_nets();
+    const std::string without = text_of(nets);
+    EXPECT_FALSE(without.contains("router") || without.contains("track_layer") || without.contains("without_global_route"));
+    nets.from_routes = true; // and none left out
+    EXPECT_EQ(ok(read_text(text_of(nets))), nets);
+    nets.unrouted = 7;
+    nets.routers = {"a router", "b"};
+    nets.wire_layers = {0, 1};
+    nets.track_layer = 1;
+    EXPECT_EQ(ok(read_text(text_of(nets))), nets);
 }
 
 TEST(RoutedNets, AFileThatIsWrong)

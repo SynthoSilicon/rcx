@@ -216,6 +216,64 @@ TEST(RouteFactors, OfFilesOfDesigns)
     EXPECT_EQ(again.model.route_factors.size(), 6u);
 }
 
+TEST(RouteFactors, ForGlobalRoutesAreAnotherFit)
+{
+    FinishedFiles files;
+    const Model model = plain_model("m");
+    RoutedNets tree = made_up(1, 300, model, "a"), routed = made_up_from_routes(2, 300, model, "b"), check = made_up_from_routes(3, 100, model, "c");
+    check.routers = {""}; // whose router didn't give its name
+    extract_with(tree, known(tree));
+    PartFactors others = ones(routed);
+    others[2].resistance = 1.5;
+    extract_with(routed, others);
+    extract_with(check, others);
+    const std::string at = files.write(tree), bt = files.write(routed), ct = files.write(check);
+    const RouteFit first = ok(fit_route_factors(model, {at}, {}));
+    EXPECT_EQ(first.wiring, Wiring::TREE);
+    const RouteFit second = ok(fit_route_factors(first.model, {bt}, {ct}));
+    EXPECT_EQ(second.wiring, Wiring::GLOBAL_ROUTE);
+    // Each leaves the other's factors and notes.
+    EXPECT_EQ(second.model.route_factors, first.model.route_factors);
+    EXPECT_EQ(second.factors, ok(fit_route_factors(std::array{&std::as_const(second.designs[0].nets)})));
+    EXPECT_GT(route_factors_of(second.model, "M3", Wiring::GLOBAL_ROUTE).resistance, 1.3);
+    const std::vector<std::string> notes{"Route factors, from finished designs:",
+                                         "  a  a.spef  2026-12-24 14:05  sha256 0123456789abcdef",
+                                         "Route factors for global routes, from finished designs:",
+                                         "  b  b.spef  2026-12-24 14:05  sha256 0123456789abcdef",
+                                         "  Global routes made by router",
+                                         "Kept out of the fits for global routes, for checking:",
+                                         "  c  c.spef  2026-12-24 14:05  sha256 0123456789abcdef"};
+    EXPECT_EQ(second.model.notes, notes);
+    const RouteFit third = ok(fit_route_factors(second.model, {at}, {}));
+    EXPECT_EQ(third.model.global_route_factors, second.model.global_route_factors);
+    EXPECT_EQ(third.model.notes.size(), notes.size());
+    EXPECT_EQ(ok(fit_route_factors(third.model, {bt}, {})).model.notes.size(), notes.size() - 2);
+
+    expect_error(fit_route_factors(model, {at, bt}, {}), "b.nets was written with global routes, and ");
+    expect_error(fit_route_factors(model, {bt}, {at}), "b.nets was written with global routes, and ");
+}
+
+TEST(RouteFactors, DesignsWhoseRoutersUsedOtherLayers)
+{
+    // One has wires on M1 and M6 too: the report numbers the layers the same for
+    // both.
+    FinishedFiles files;
+    const Model model = plain_model("m");
+    RoutedNets a = made_up_from_routes(1, 100, model, "a"), b = made_up_from_routes(2, 100, model, "b");
+    b.wire_layers = {0, 1, 2, 3, 5};
+    b.nets[0].parts.emplace_back(0, NetRc{.ohms = 1.0, .ground_femtofarads = 1.0});
+    for (RoutedNets *each : {&a, &b})
+        extract_with(*each, ones(*each));
+    const std::string at = files.write(a), bt = files.write(b);
+    const RouteFit fit = ok(fit_route_factors(model, {at, bt}, {}));
+    for (const FinishedDesign &design : fit.designs)
+        EXPECT_EQ(design.nets.wire_layers, (std::vector<std::uint32_t>{0, 1, 2, 3, 5}));
+    EXPECT_TRUE(std::ranges::contains(fit.model.global_route_factors, "M1", &RouteFactors::name));
+    // Lengths are told in tracks of the options' lowest layer.
+    b.track_layer = 2;
+    expect_error(fit_route_factors(model, {at, files.write(b)}, {}), "for different technologies");
+}
+
 // Another extension may write a design's R and C.
 TEST(RouteFactors, RcThatIsNotFromAFile)
 {

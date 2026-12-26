@@ -196,25 +196,30 @@ namespace rcx
 
     std::string error_report(const RouteFit &fit)
     {
-        std::string text = std::format("rcx error report: estimates before routing\n"
+        const RoutedNets &first = fit.designs.front().nets;
+        const auto track_layer = std::ranges::lower_bound(first.wire_layers, first.track_layer) - first.wire_layers.begin() + 1;
+        std::string text = std::format("rcx error report: estimates {}\n"
                                        "\n"
                                        "How far each net's estimate is from what the extractor found on its finished route, in %.\n"
                                        "  size   how large the error is, on average\n"
                                        "  mean   the average error: above 0 if the estimate has too much\n"
                                        "  95%    95 of 100 nets are no further off than this\n"
                                        "The errors in ground and coupling capacitance are shares of a net's whole capacitance.\n"
-                                       "Lengths are in tracks of layer 1, the lowest that signals use. Nets under {:g} tracks are left out,\n"
+                                       "Layer 1 is the lowest that signals use. Lengths are in tracks of {}. Nets under {:g} tracks are left out,\n"
                                        "and Nets is the share of the rest. A net is on the layer that most of its capacitance is on.\n"
                                        "\n",
+                                       first.from_routes ? "from global routes" : "before routing", track_layer == 1 ? "it" : std::format("layer {}", track_layer),
                                        kLeastTracks);
         text += far_factors(fit);
         for (std::size_t i = 0; i < fit.designs.size(); ++i)
         {
             const RoutedNets &design = fit.designs[i].nets;
-            const double all = double(std::max<std::size_t>(design.nets.size() + design.unplaced + design.not_extracted, 1));
-            text += std::format("\nDesign {}, {}: {}, {}% of them without RC from the extractor and {}% with a cell that isn't placed\n", i + 1,
+            const double all = double(std::max<std::size_t>(design.nets.size() + design.unplaced + design.not_extracted + design.unrouted, 1));
+            text += std::format("\nDesign {}, {}: {}, {}% of them without RC from the extractor{} and {}% with a cell that isn't placed\n", i + 1,
                                 fit.designs[i].fitted ? "which the route factors are fitted to" : "kept out of the fit", roughly(std::size_t(all)),
-                                percent(double(design.not_extracted) / all, false), percent(double(design.unplaced) / all, false));
+                                percent(double(design.not_extracted) / all, false),
+                                design.from_routes ? std::format(", {}% without a global route", percent(double(design.unrouted) / all, false)) : std::string{},
+                                percent(double(design.unplaced) / all, false));
             text += section(fit, design, false) + section(fit, design, true);
         }
         return text;

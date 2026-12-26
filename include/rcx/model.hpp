@@ -42,6 +42,14 @@ namespace rcx
         friend bool operator==(const ModelVia &, const ModelVia &) = default;
     };
 
+    /// @brief Where a net's wires come from: a tree that rcx makes over its pins,
+    /// or a global router.
+    enum class Wiring
+    {
+        TREE,
+        GLOBAL_ROUTE
+    };
+
     /// @brief What an estimate multiplies the R and C of a layer's wires, or of a
     /// cut layer's vias, by: a router makes detours, changes layers and adds
     /// vias, which can't be seen before it has run. The same at every corner.
@@ -76,8 +84,15 @@ namespace rcx
         std::string name;
         std::vector<ModelLayer> layers;
         std::vector<ModelVia> vias;
-        /// @brief Layers and vias with none have factors of 1.
+        /// @brief For nets with a tree. Layers and vias with none have factors of
+        /// 1.
         std::vector<RouteFactors> route_factors = {};
+        /// @brief For nets with a global route, which has some of the router's
+        /// detours, layers and vias in it already.
+        std::vector<RouteFactors> global_route_factors = {};
+        /// @brief Those for one kind of wiring.
+        std::vector<RouteFactors> &factors(Wiring wiring) { return wiring == Wiring::TREE ? route_factors : global_route_factors; }
+        const std::vector<RouteFactors> &factors(Wiring wiring) const { return wiring == Wiring::TREE ? route_factors : global_route_factors; }
         /// @brief None: one with no name and scales of 1.
         std::vector<ModelCorner> corners;
         /// @brief Where its values come from, for the start of its file: a line
@@ -92,7 +107,7 @@ namespace rcx
     std::expected<void, std::string> add_via(Model &model, ModelVia via);
     std::expected<void, std::string> add_corner(Model &model, ModelCorner corner);
     // For a layer or via that the model has already.
-    std::expected<void, std::string> add_route_factors(Model &model, RouteFactors factors);
+    std::expected<void, std::string> add_route_factors(Model &model, RouteFactors factors, Wiring wiring = Wiring::TREE);
     // Its own values for a layer or via that the model has already. A layer
     // with a table in the model has one here too.
     std::expected<void, std::string> add_layer(const Model &model, ModelCorner &corner, ModelLayer layer);
@@ -104,7 +119,7 @@ namespace rcx
     std::optional<ModelVia> via_at(const Model &model, const ModelCorner *corner, const std::string &name);
 
     /// @brief The factors for a layer or via; all 1 if the model has none for it.
-    RouteFactors route_factors_of(const Model &model, const std::string &name);
+    RouteFactors route_factors_of(const Model &model, const std::string &name, Wiring wiring = Wiring::TREE);
 
     /// @brief Keeps a model for this session, in place of any of its name, or
     /// says why it can't be used. Models aren't saved with the database, and

@@ -1,7 +1,8 @@
 #pragma once
-// One net's RC network from where its pins are.
+// One net's RC network, from where its wires go.
 
 #include "rcx/nearby_metal.hpp"
+#include "rcx/topology.hpp"
 #include "rcx/wires.hpp"
 
 #include <le/extension.hpp>
@@ -13,14 +14,6 @@
 
 namespace rcx
 {
-    /// @brief A pin or port of a net: where a wire reaches it.
-    struct Terminal
-    {
-        le::Point at;
-        /// @brief Its routing layer, an index into Wires::layers.
-        std::uint32_t layer = 0;
-    };
-
     struct Network
     {
         /// @brief Each node's place; terminals[i] is on node terminal_nodes[i].
@@ -38,12 +31,13 @@ namespace rcx
         std::int64_t length = 0;
     };
 
-    /// @brief The network of a wire tree over the terminals. Every branch goes
-    /// on a pair of layers by its length, its horizontal part on one and its
-    /// vertical part on the other, with a via wherever two layers meet and
-    /// from each pin up to its wires. The same terminals always give the same
-    /// nodes, resistors and capacitances, whatever their order.
-    /// `metal` is needed for the wires on layers with a table.
+    /// @brief The network of a net's wires, with a via wherever two layers meet
+    /// and from each pin up to its wires. `metal` is needed for the wires on
+    /// layers with a table.
+    Network build_network(const Topology &topology, const Wires &wires, double max_segment_um, const NearbyMetal *metal = nullptr);
+
+    /// @brief That of a tree over the terminals. The same terminals always give the
+    /// same nodes, resistors and capacitances, whatever their order.
     Network build_network(std::span<const Terminal> terminals, const Wires &wires, double max_segment_um, const NearbyMetal *metal = nullptr);
 
     struct Rc
@@ -60,11 +54,7 @@ namespace rcx
         friend bool operator==(const Rc &, const Rc &) = default;
     };
 
-    /// @brief How much of that network's R and C each layer's wires have, by index
-    /// of Wires::layers, and then the vias, by index of Wires::via_ohms. Gives the
-    /// length of its wires too, in dbu.
-    std::vector<Rc> network_parts(std::span<const Terminal> terminals, const Wires &wires, double max_segment_um, const NearbyMetal *metal, std::int64_t &length);
-
-    /// @brief The wires of that network.
-    std::vector<Span> wire_spans(std::span<const Terminal> terminals, const Wires &wires);
+    /// @brief How much of a network's R and C each layer's wires have, by index
+    /// of Wires::layers, and then the vias, by index of Wires::via_ohms.
+    std::vector<Rc> network_parts(const Topology &topology, const Wires &wires, double max_segment_um, const NearbyMetal *metal);
 }

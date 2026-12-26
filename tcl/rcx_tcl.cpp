@@ -127,6 +127,12 @@ namespace
             if (count > 0)
                 text += std::format("rcx: {} {}\n", count, what);
         };
+        if (report.routed > 0 || report.unrouted > 0)
+            text += std::format("rcx: {} net(s) with their global route's wires, and {} that have none with a tree\n", report.routed, report.unrouted);
+        note(report.far_pins, std::format("pin(s) are over {:g} tracks from their net's global route, which may be from before their cells moved", rcx::kFarTracks).c_str());
+        note(report.block_routes, "global route(s) in the layouts of placed blocks aren't used: only the current layout's are");
+        if (report.no_global_route_factors)
+            text += std::format("rcx: model {} has no route factors for global routes: 1 is used for them\n", report.model);
         note(report.unplaced, "net(s) have no estimate: a cell on them isn't placed");
         note(report.unlinked, "placement(s) aren't matched to the netlist: run link");
         note(report.kept, "net(s) keep the RC another source gave them (-replace replaces it)");
@@ -150,9 +156,10 @@ namespace
     // The names that the error report has numbers for, and the factors.
     std::string describe(const rcx::RouteFit &fit)
     {
-        std::string text = std::format("rcx: route factors of model {}\n{:<14}{:>12}{:>8}{:>10}\n", fit.model.name, "", "Resistance", "Ground", "Coupling");
+        std::string text = std::format("rcx: route factors of model {}{}\n{:<14}{:>12}{:>8}{:>10}\n", fit.model.name, fit.wiring == rcx::Wiring::TREE ? "" : " for global routes", "",
+                                       "Resistance", "Ground", "Coupling");
         const rcx::RoutedNets &design = fit.designs.front().nets;
-        for (const rcx::RouteFactors &factors : fit.model.route_factors)
+        for (const rcx::RouteFactors &factors : fit.model.factors(fit.wiring))
         {
             const bool layer = std::ranges::contains(design.layers, factors.name);
             text += std::format("{:<14}{:>12.4g}{:>8.4g}{:>10}\n", factors.name, factors.resistance, factors.ground_capacitance,
@@ -190,7 +197,7 @@ namespace
 }
 
 int rcx_estimate_cmd(const char *corner, const char *model, const char *model_corner, const char *min_layer, const char *max_layer,
-                     const char *pair_lengths, const char *power_layers_text, double max_segment, int replace)
+                     const char *pair_lengths, const char *power_layers_text, double max_segment, int ignore_global_routes, int replace)
 {
     le::ext::ExtensionContext ctx = context();
     const auto report = rcx::estimate(ctx, {.corner = corner,
@@ -201,6 +208,7 @@ int rcx_estimate_cmd(const char *corner, const char *model, const char *model_co
                                             .model = model,
                                             .model_corner = model_corner,
                                             .power_layers = power_layers(power_layers_text),
+                                            .ignore_global_routes = ignore_global_routes != 0,
                                             .replace = replace != 0});
     if (!report)
         return fail(ctx, report.error());
@@ -358,12 +366,13 @@ int rcx_model_via_cmd(const char *name, const char *resistance, const char *capa
     });
 }
 
-int rcx_model_route_factors_cmd(const char *name, double resistance, double ground, double coupling)
+int rcx_model_route_factors_cmd(const char *name, double resistance, double ground, double coupling, int global_routes)
 {
     return add_to_model([&](rcx::Model &model, const Units &, const rcx::ModelCorner *corner) -> std::expected<void, std::string> {
         if (corner)
             return std::unexpected("comes in the model's block: route factors are the same at every corner");
-        return rcx::add_route_factors(model, {.name = name, .resistance = resistance, .ground_capacitance = ground, .coupling_capacitance = coupling});
+        return rcx::add_route_factors(model, {.name = name, .resistance = resistance, .ground_capacitance = ground, .coupling_capacitance = coupling},
+                                      global_routes ? rcx::Wiring::GLOBAL_ROUTE : rcx::Wiring::TREE);
     });
 }
 
@@ -443,7 +452,7 @@ int rcx_read_test_layout_cmd(const char *name, const char *list, const char *fil
 }
 
 int rcx_write_routed_nets_cmd(const char *path, const char *corner, const char *model, const char *model_corner, const char *min_layer,
-                              const char *max_layer, const char *pair_lengths, const char *power_layers_text)
+                              const char *max_layer, const char *pair_lengths, const char *power_layers_text, int ignore_global_routes)
 {
     le::ext::ExtensionContext ctx = context();
     const auto nets = rcx::routed_nets(ctx, {.corner = corner,
@@ -452,12 +461,16 @@ int rcx_write_routed_nets_cmd(const char *path, const char *corner, const char *
                                              .pair_lengths_um = numbers(pair_lengths),
                                              .model = model,
                                              .model_corner = model_corner,
-                                             .power_layers = power_layers(power_layers_text)});
+                                             .power_layers = power_layers(power_layers_text),
+                                             .ignore_global_routes = ignore_global_routes != 0});
     if (!nets)
         return fail(ctx, nets.error());
     if (const auto written = write_file(path, [&](std::ostream &out) { rcx::write_routed_nets(*nets, out); }); !written)
         return fail(ctx, written.error());
-    std::string text = std::format("rcx: design {}: {} with an extractor's R and C, from {}\n", nets->design, count(nets->nets.size(), "net"), count(nets->sources.size(), "file"));
+    std::string text = std::format("rcx: design {}: {} with {}an extractor's R and C, from {}\n", nets->design, count(nets->nets.size(), "net"),
+                                   nets->from_routes ? "a global route and " : "", count(nets->sources.size(), "file"));
+    if (nets->unrouted > 0)
+        text += std::format("rcx: {} left out: no global route\n", count(nets->unrouted, "net"));
     if (nets->not_extracted > 0)
         text += std::format("rcx: {} left out: no R and C from an extractor at that corner\n", count(nets->not_extracted, "net"));
     if (nets->unplaced > 0)

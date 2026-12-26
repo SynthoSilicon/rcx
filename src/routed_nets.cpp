@@ -1,5 +1,6 @@
 #include "rcx/routed_nets.hpp"
 
+#include "global_routes.hpp"
 #include "net_parts.hpp"
 #include "source_file.hpp"
 
@@ -128,14 +129,6 @@ namespace rcx
             std::vector<Net> nets_;
         };
 
-        std::string net_name(const le::Root &root, const le::OccurrenceOf<le::NetId> &net)
-        {
-            std::string name;
-            for (const le::InstanceId instance : net.occurrence.path)
-                name += root.get_instance(instance)->name + "/";
-            return name + root.get_net(net.id)->name;
-        }
-
         // The options that choose which layers wires go on, but for the defaults.
         std::string options_text(const Options &options)
         {
@@ -239,6 +232,7 @@ namespace rcx
         }
         // The factors are what the parts are for finding.
         model->route_factors.clear();
+        model->global_route_factors.clear();
         Options chosen = options;
 
         const le::ext::ReadView view = ctx.read();
@@ -263,15 +257,18 @@ namespace rcx
         for (const WireLayer &layer : wires.layers)
             found.layers.push_back(layer.name);
         found.vias = wires.via_cuts;
-        std::set<std::uint32_t> used;
-        for (const LayerPair &pair : wires.pairs)
-            used.insert({pair.horizontal, pair.vertical});
-        found.wire_layers.assign(used.begin(), used.end());
-        const WireLayer &lowest = wires.layers[found.wire_layers.front()];
+        for (std::uint32_t layer = 0; layer < wires.layers.size(); ++layer)
+            if (wires.has_wires(layer))
+                found.wire_layers.push_back(layer);
+        found.track_layer = track_layer(wires);
+        const WireLayer &lowest = wires.layers[found.track_layer];
         if (!(lowest.pitch_um > 0.0))
             return std::unexpected(std::format("layer {} has no PITCH in the LEF, which lengths are counted in", lowest.name));
         found.track_um = lowest.pitch_um;
         found.unplaced = design->unplaced;
+        found.from_routes = design->from_routes;
+        found.routers = design->routers;
+        found.unrouted = design->unrouted;
 
         const Extracted extracted(root, corner, design->supplies);
         std::set<std::string> sources;
@@ -316,7 +313,7 @@ namespace rcx
     {
         std::string text = std::format("{}\n", kFormat);
         text += "# Nets of a finished design, for rcx_fit_route_factors: what an extractor found for each, and what rcx\n"
-                "# estimates from the placement, by layer. In ohm and fF, and lengths in microns.\n";
+                "# estimates from the placement or from a global route, by layer. In ohm and fF, and lengths in microns.\n";
         const auto add = [&](const char *key, const std::string &value) { text += value.empty() ? std::string{} : std::format("{} {}\n", key, value); };
         add("design", word(nets.design));
         add("model_sum", nets.model_sum);
@@ -333,6 +330,13 @@ namespace rcx
         }
         for (const std::uint32_t layer : nets.wire_layers)
             add("wires_on", word(nets.layers[layer]));
+        // Without global routes the file is as it was before there were any.
+        if (nets.track_layer != nets.wire_layers.front())
+            add("track_layer", word(nets.layers[nets.track_layer]));
+        if (nets.from_routes)
+            add("without_global_route", std::to_string(nets.unrouted));
+        for (const std::string &router : nets.routers)
+            add("router", word(router));
         for (const RcSource &source : nets.sources)
             add("source", std::format("{} {} {}", word(source.path), word(source.changed), word(source.sum)));
         for (const std::string &program : nets.programs)
@@ -373,7 +377,7 @@ namespace rcx
             ++number;
             return bool(std::getline(in, text));
         };
-        bool nets = false;
+        bool nets = false, track_layer = false;
         while (!nets)
         {
             if (!read())
@@ -401,14 +405,21 @@ namespace rcx
                 for (std::string_view cut = next(line); !cut.empty(); cut = next(line))
                     found.vias.back().push_back(from_word(cut));
             }
-            else if (key == "wires_on")
+            else if (key == "wires_on" || key == "track_layer")
             {
                 const std::string name = from_word(next(line));
                 const auto at = std::ranges::find(found.layers, name);
                 if (at == found.layers.end())
                     return wrong(std::format("there is no layer {}", name));
-                found.wire_layers.push_back(std::uint32_t(at - found.layers.begin()));
+                const auto layer = std::uint32_t(at - found.layers.begin());
+                if (key == "wires_on")
+                    found.wire_layers.push_back(layer);
+                else
+                    found.track_layer = layer;
+                track_layer |= key == "track_layer";
             }
+            else if (key == "router")
+                found.routers.push_back(from_word(next(line)));
             else if (key == "source")
             {
                 RcSource source;
@@ -419,9 +430,10 @@ namespace rcx
             }
             else if (key == "program")
                 found.programs.push_back(from_word(next(line)));
-            else if (key == "unplaced" || key == "not_extracted")
+            else if (key == "unplaced" || key == "not_extracted" || key == "without_global_route")
             {
-                if (!parse(next(line), key == "unplaced" ? found.unplaced : found.not_extracted))
+                found.from_routes |= key == "without_global_route";
+                if (!parse(next(line), key == "unplaced" ? found.unplaced : key == "not_extracted" ? found.not_extracted : found.unrouted))
                     return wrong(std::format("{} isn't a number", key));
             }
             else if (key == "nets")
@@ -431,6 +443,8 @@ namespace rcx
         }
         if (found.model_sum.empty() || found.wire_layers.empty() || !(found.track_um > 0.0) || found.vias.size() + 1 != found.layers.size())
             return wrong("the start of the file isn't whole");
+        if (!track_layer)
+            found.track_layer = found.wire_layers.front();
         while (true)
         {
             if (!read())

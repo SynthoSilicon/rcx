@@ -9,11 +9,6 @@ namespace rcx
 {
     namespace
     {
-        bool used(const Wires &wires, std::uint32_t layer)
-        {
-            return std::ranges::any_of(wires.pairs, [&](const LayerPair &pair) { return pair.horizontal == layer || pair.vertical == layer; });
-        }
-
         // Fixed metal never leaves less of a cell than this for wires: the
         // rest would fill up with the first one.
         constexpr double kLeastFree = 0.1;
@@ -22,7 +17,7 @@ namespace rcx
     bool NearbyMetal::matters(const Wires &wires)
     {
         for (std::uint32_t i = 0; i < wires.layers.size(); ++i)
-            if (used(wires, i) && wires.layers[i].table)
+            if (wires.has_wires(i) && wires.layers[i].table)
                 return true;
         return false;
     }
@@ -33,15 +28,16 @@ namespace rcx
         if (width <= 0 || height <= 0)
             return std::unexpected("the layout has no die area, which the model's nearby metal is measured over");
         std::uint32_t lowest = std::numeric_limits<std::uint32_t>::max(), highest = 0;
-        for (const LayerPair &pair : wires.pairs)
-        {
-            lowest = std::min({lowest, pair.horizontal, pair.vertical});
-            highest = std::max({highest, pair.horizontal, pair.vertical});
-        }
+        for (std::uint32_t i = 0; i < wires.layers.size(); ++i)
+            if (wires.has_wires(i))
+            {
+                lowest = std::min(lowest, i);
+                highest = i;
+            }
         // How many layers away a table looks.
         std::uint32_t reach = 1;
         for (std::uint32_t i = lowest; i <= highest; ++i)
-            if (const auto &table = wires.layers[i].table; used(wires, i) && table && (has(*table, Cover::ABOVE_2) || has(*table, Cover::BELOW_2)))
+            if (const auto &table = wires.layers[i].table; wires.has_wires(i) && table && (has(*table, Cover::ABOVE_2) || has(*table, Cover::BELOW_2)))
                 reach = 2;
         NearbyMetal metal;
         metal.farads_ = 1e-15 / wires.dbu_per_um;
@@ -49,13 +45,13 @@ namespace rcx
         for (std::uint32_t i = metal.first_; i <= std::min<std::size_t>(highest + reach, wires.layers.size() - 1); ++i)
         {
             const WireLayer &wire = wires.layers[i];
-            if (used(wires, i) && wire.pitch_um <= 0.0)
+            if (wires.has_wires(i) && wire.pitch_um <= 0.0)
                 return std::unexpected(std::format("layer {} has no PITCH (update_layer -pitch), which the model needs to tell how full it is", wire.name));
             metal.layers_.push_back({.width = wire.width_um * wires.dbu_per_um,
                                      .pitch = wire.pitch_um * wires.dbu_per_um,
                                      .table = std::nullopt,
                                      .horizontal = wire.direction == le::RoutingDirection::H});
-            if (used(wires, i) && wire.table)
+            if (wires.has_wires(i) && wire.table)
                 metal.layers_.back().table.emplace(*wire.table, wire.width_um, wire.pitch_um);
         }
         metal.die_ = die;

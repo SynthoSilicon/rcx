@@ -3,7 +3,9 @@
 #include "rcx/nearby_metal.hpp"
 #include "rcx/network.hpp"
 #include "rcx/placed_pins.hpp"
+#include "rcx/topology.hpp"
 
+#include "global_routes.hpp"
 #include "net_parts.hpp"
 
 #include <le/parasitics.hpp>
@@ -16,11 +18,14 @@
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <format>
 #include <map>
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace rcx
@@ -61,6 +66,9 @@ namespace rcx
             le::NetParasiticsData data{};
             std::size_t shapeless_pins = 0, unplaced_ports = 0;
             std::int64_t length = 0;
+            bool routed = false; // from a global route
+            std::size_t far_pins = 0;
+            std::string error; // no network, since its global route is wrong
         };
 
         // An edit to make: with no `data` a deletion, with no `id` a creation.
@@ -133,14 +141,19 @@ namespace rcx
 
         // What an estimate needs to be brought up to date. Everything here
         // comes from the database at change log sequence `sequence`:
+        //  - `routes` from the top Layout's GlobalRoutes, and which net of the
+        //    netlist each names; none if the options say so;
         //  - `wires` from the Technology, its Layers and Vias, the
-        //    estimate's options, and the model they name;
+        //    estimate's options, the model they name, and the layers in
+        //    `routes`; `route_wires`, for nets in `routes`, too;
         //  - `pins` from the Placements, the cells' and blocks' Abstracts and
         //    Layouts, the physical ports, and the netlist's leaves;
         //  - `metal` from the top Layout's die area, the special wiring of it
         //    and the placed blocks' Layouts, options.power_layers, and
         //    `pieces`; only if the model depends on it;
-        //  - `pieces`, each net's wires in `metal`, from `pins` and `wires`;
+        //  - `pieces`, each net's wires in `metal`, from `pins`, `wires` and its
+        //    global route, whose wires may take their width from the net's
+        //    non-default rule;
         //  - `networks` from the corner's NetParasitics.
         // Planner::find_changes() says how each kind of change reaches them.
         // Not nested in Estimate: a nested struct's default member values
@@ -155,7 +168,9 @@ namespace rcx
             std::weak_ptr<const Flat> connectivity;
             std::uint64_t version = 0;
             le::LayoutId layout;
-            Wires wires;
+            GlobalRoutes routes;
+            // With the model's route factors for each kind of wiring.
+            Wires wires, route_wires;
             std::optional<PlacedPins> pins;
             std::optional<NearbyMetal> metal;
             NetPieces pieces;
@@ -289,54 +304,6 @@ namespace rcx
             return found;
         }
 
-        // The network a net should have, from the database and the metal near
-        // its wires.
-        Wanted want(const le::Root &root, const Flat &flat, const PlacedPins &pins, const Wires &wires, const NearbyMetal *metal,
-                    const Options &options, le::RcCornerId corner, Index net)
-        {
-            Members found = members_of(root, flat, pins, net);
-            Wanted wanted{.kind = found.kind, .shapeless_pins = found.shapeless_pins, .unplaced_ports = found.unplaced_ports};
-            if (found.kind != Wanted::Kind::NETWORK)
-                return wanted;
-            std::vector<Member> &members = found.members;
-            const std::size_t pin_count = found.pin_count;
-            Network network = build_network(found.terminals, wires, options.max_segment_um, metal);
-            wanted.length = network.length;
-            le::NetParasiticsData &data = wanted.data;
-            data.rc_corner = corner;
-            data.net = flat.net_occurrence(net);
-            data.source = kSource;
-            data.node_count = int(network.nodes.size());
-            for (std::size_t i = 0; i < pin_count; ++i)
-                data.node_pins.push_back(std::move(members[i].pin));
-            for (std::size_t i = pin_count; i < members.size(); ++i)
-                data.node_ports.push_back(std::move(members[i].port));
-            const std::span<const std::uint32_t> nodes(network.terminal_nodes);
-            data.node_pin_index = nodes.first(pin_count);
-            data.node_port_index = nodes.subspan(pin_count);
-            std::vector<std::int64_t> x, y;
-            for (const le::Point &node : network.nodes)
-            {
-                x.push_back(node.x);
-                y.push_back(node.y);
-            }
-            data.node_x = x;
-            data.node_y = y;
-            data.res_a = network.res_a;
-            data.res_b = network.res_b;
-            data.res_ohms = network.ohms;
-            data.cap_node = network.ground_nodes;
-            data.cap_farads = network.ground_farads;
-            // To wires that aren't routed yet, so it names no other net: a
-            // timer can still treat it as coupling.
-            data.cc_node = network.coupling_nodes;
-            data.cc_farads = network.coupling_farads;
-            data.cc_other.resize(network.coupling_nodes.size());
-            data.cc_other_node = std::vector<std::uint32_t>(network.coupling_nodes.size(), 0);
-            assert(!le::edit::check_net_parasitics(root, data));
-            return wanted;
-        }
-
         // The Schematic an occurrence starts from.
         le::SchematicId top_of(const le::Root &root, const le::OccurrenceOf<le::NetId> &net)
         {
@@ -359,21 +326,96 @@ namespace rcx
             {
             }
 
+            // After an error nothing is saved: the changes were read already.
             std::expected<Plan, std::string> plan()
             {
-                std::expected<Wires, std::string> wires = read_wires(root_, technology_, estimate_.options, model_);
-                if (!wires)
-                    return std::unexpected(wires.error());
-                Changes changes = find_changes(*wires);
+                auto made = make_plan();
+                if (!made)
+                    estimate_.saved.reset();
+                return made;
+            }
+
+            // What each net gets from each layer, for an estimate that has nothing
+            // saved and is never written.
+            std::expected<DesignParts, std::string> parts()
+            {
+                if (const auto started = start_again(); !started)
+                    return std::unexpected(started.error());
+                const Saved &saved = *estimate_.saved;
+                const NearbyMetal *metal = saved.metal ? &*saved.metal : nullptr;
+                const bool from_routes = !saved.routes.empty();
+                std::vector<Wanted::Kind> kinds(flat_.nets().size());
+                std::vector<NetParts> all(kinds.size());
+                std::vector<std::string> errors(kinds.size());
+                in_parallel(all.size(), [&](std::size_t i) {
+                    const Index net = Index(i);
+                    const Members found = members_of(root_, flat_, *saved.pins, net);
+                    kinds[i] = found.kind;
+                    if (found.kind != Wanted::Kind::NETWORK || saved.routes.of(net).valid() != from_routes)
+                        return;
+                    const auto wiring = wiring_of(net, found.terminals);
+                    if (!wiring)
+                    {
+                        errors[i] = wiring.error();
+                        return;
+                    }
+                    all[i].net = flat_.net_occurrence(net);
+                    all[i].length = wiring->topology.length;
+                    all[i].parts = network_parts(wiring->topology, *wiring->wires, estimate_.options.max_segment_um, metal);
+                    const le::NetParasiticsData *have = root_.get_net_parasitics(saved.networks[i]);
+                    if (have && have->source != kSource)
+                        all[i].other = saved.networks[i];
+                });
+                if (const auto wrong = std::ranges::find_if(errors, [](const std::string &error) { return !error.empty(); }); wrong != errors.end())
+                    return std::unexpected(*wrong);
+                DesignParts found{.name = root_.get_design(estimate_.design)->name,
+                                  .wires = saved.wires,
+                                  .nets = {},
+                                  .from_routes = from_routes,
+                                  .unplaced = std::size_t(std::ranges::count(kinds, Wanted::Kind::UNPLACED)),
+                                  .supplies = {}};
+                for (const auto &[id, net] : saved.network_nets)
+                    if (flat_.nets()[net].supply)
+                        found.supplies.push_back(id);
+                std::set<std::string> routers;
+                for (std::size_t i = 0; i < all.size(); ++i)
+                {
+                    if (kinds[i] != Wanted::Kind::NETWORK)
+                        continue;
+                    const le::GlobalRouteData *route = root_.get_global_route(saved.routes.of(Index(i)));
+                    if (from_routes && !route)
+                    {
+                        ++found.unrouted;
+                        continue;
+                    }
+                    if (route)
+                        routers.insert(route->source);
+                    found.nets.push_back(std::move(all[i]));
+                }
+                found.routers.assign(routers.begin(), routers.end());
+                return found;
+            }
+
+        private:
+            std::expected<Plan, std::string> make_plan()
+            {
+                auto found = find_changes();
+                if (!found)
+                    return std::unexpected(found.error());
+                Changes &changes = *found;
+                if (!changes.all)
+                {
+                    const auto wires = read_both_wires(estimate_.saved->routes);
+                    if (!wires)
+                        return std::unexpected(wires.error());
+                    changes.all = wires->tree != estimate_.saved->wires || wires->route != estimate_.saved->route_wires;
+                }
                 if (changes.fixed_metal && !changes.all && estimate_.saved->metal)
                     changes.all = estimate_.saved->pins->die(view_) != estimate_.saved->metal->die();
                 if (changes.all)
                 {
-                    if (const auto started = start_again(std::move(*wires)); !started)
-                    {
-                        estimate_.saved.reset();
+                    if (const auto started = start_again(); !started)
                         return std::unexpected(started.error());
-                    }
                     changes.nets.resize(flat_.nets().size());
                     std::ranges::iota(changes.nets, Index(0));
                 }
@@ -391,49 +433,14 @@ namespace rcx
                 plan_.report.corner_name = root_.get_rc_corner(estimate_.corner)->name;
                 plan_.mutation_version = root_.mutation_version();
                 plan_.sequence = saved.sequence;
-                decide(changes.nets);
+                if (const auto decided = decide(changes.nets); !decided)
+                    return std::unexpected(decided.error());
                 return std::move(plan_);
             }
 
-            // What each net gets from each layer, for an estimate that has nothing
-            // saved and is never written.
-            std::expected<DesignParts, std::string> parts()
-            {
-                std::expected<Wires, std::string> wires = read_wires(root_, technology_, estimate_.options, model_);
-                if (!wires)
-                    return std::unexpected(wires.error());
-                if (const auto started = start_again(std::move(*wires)); !started)
-                    return std::unexpected(started.error());
-                const Saved &saved = *estimate_.saved;
-                const NearbyMetal *metal = saved.metal ? &*saved.metal : nullptr;
-                std::vector<Wanted::Kind> kinds(flat_.nets().size());
-                std::vector<NetParts> all(kinds.size());
-                in_parallel(all.size(), [&](std::size_t i) {
-                    const Index net = Index(i);
-                    const Members found = members_of(root_, flat_, *saved.pins, net);
-                    kinds[i] = found.kind;
-                    if (found.kind != Wanted::Kind::NETWORK)
-                        return;
-                    all[i].net = flat_.net_occurrence(net);
-                    all[i].parts = network_parts(found.terminals, saved.wires, estimate_.options.max_segment_um, metal, all[i].length);
-                    const le::NetParasiticsData *have = root_.get_net_parasitics(saved.networks[i]);
-                    if (have && have->source != kSource)
-                        all[i].other = saved.networks[i];
-                });
-                DesignParts found{.name = root_.get_design(estimate_.design)->name, .wires = saved.wires, .nets = {}, .unplaced = std::size_t(std::ranges::count(kinds, Wanted::Kind::UNPLACED)), .supplies = {}};
-                for (const auto &[id, net] : saved.network_nets)
-                    if (flat_.nets()[net].supply)
-                        found.supplies.push_back(id);
-                for (std::size_t i = 0; i < all.size(); ++i)
-                    if (kinds[i] == Wanted::Kind::NETWORK)
-                        found.nets.push_back(std::move(all[i]));
-                return found;
-            }
-
-        private:
             // The nets to look at again. `all` when what changed isn't a few
             // nets, or can't be told.
-            Changes find_changes(const Wires &wires)
+            std::expected<Changes, std::string> find_changes()
             {
                 const Changes everything{.all = true, .fixed_metal = true, .nets = {}};
                 if (!estimate_.saved)
@@ -441,7 +448,7 @@ namespace rcx
                 Saved &saved = *estimate_.saved;
                 const le::ChangeLog &log = root_.change_log();
                 const bool same_connectivity = !saved.connectivity.owner_before(connectivity_) && !connectivity_.owner_before(saved.connectivity);
-                if (!same_connectivity || !log.covers(saved.sequence) || saved.wires != wires)
+                if (!same_connectivity || !log.covers(saved.sequence))
                     return everything;
                 const Flat::Changes netlist = flat_.changes_since(saved.version);
                 if (netlist.all)
@@ -449,12 +456,13 @@ namespace rcx
 
                 Changes changes{.all = false, .fixed_metal = false, .nets = netlist.nets};
                 std::vector<Index> leaves;
+                std::vector<le::GlobalRouteId> routes;
                 saved.networks.resize(flat_.nets().size());
                 bool ports = false;
                 std::vector<le::ChangeLogEntry> entries;
                 log.for_each_since(saved.sequence, [&](const le::ChangeLogEntry &entry) { entries.push_back(entry); });
                 for (const le::ChangeLogEntry &entry : entries)
-                    if (!apply(entry, changes, leaves, ports))
+                    if (!apply(entry, changes, leaves, routes, ports))
                         return everything;
 
                 for (const Index leaf : leaves)
@@ -471,11 +479,14 @@ namespace rcx
                         if (port.net != Flat::none)
                             changes.nets.push_back(port.net);
                 }
+                if (!estimate_.options.ignore_global_routes)
+                    if (const auto changed = update_routes(netlist.nets, routes, changes.nets); !changed)
+                        return std::unexpected(changed.error());
                 return changes;
             }
 
             // What one change reaches. False: everything.
-            bool apply(const le::ChangeLogEntry &entry, Changes &changes, std::vector<Index> &leaves, bool &ports)
+            bool apply(const le::ChangeLogEntry &entry, Changes &changes, std::vector<Index> &leaves, std::vector<le::GlobalRouteId> &routes, bool &ports)
             {
                 Saved &saved = *estimate_.saved;
                 const bool bulk = entry.op == le::ChangeOp::BULK;
@@ -505,6 +516,16 @@ namespace rcx
                     return true;
                 case NetParasitics:
                     return !bulk && network_changed({entry.index, entry.generation}, changes.nets);
+                case GlobalRoute:
+                    if (estimate_.options.ignore_global_routes)
+                        return true;
+                    routes.push_back({entry.index, entry.generation});
+                    return !bulk;
+                case NonDefaultRule:
+                case NonDefaultRuleLayer:
+                    // The widths of the global routes' wires. Which rule a net has
+                    // comes through the connectivity.
+                    return saved.routes.empty();
                 case PhysicalPort:
                 case PhysicalPortSegment:
                 case Port:
@@ -534,6 +555,23 @@ namespace rcx
                     // Abstract, Layout and Placements with it.
                     return true;
                 }
+            }
+
+            // Global routes that changed, and nets of the netlist that did, whose
+            // global routes may be for others now. Adds the nets to look at to
+            // `nets`.
+            std::expected<void, std::string> update_routes(const std::vector<Index> &changed_nets, std::vector<le::GlobalRouteId> &routes, std::vector<Index> &nets)
+            {
+                GlobalRoutes &saved = estimate_.saved->routes;
+                std::ranges::sort(routes);
+                routes.erase(std::ranges::unique(routes).begin(), routes.end());
+                for (const le::GlobalRouteId route : routes)
+                    if (const auto changed = saved.route_changed(root_, flat_, route, nets); !changed)
+                        return changed;
+                if (const auto changed = saved.nets_changed(root_, flat_, changed_nets, nets); !changed)
+                    return changed;
+                saved.check_layers(root_);
+                return {};
             }
 
             // A NetParasitics that something else changed, or undo did.
@@ -658,14 +696,54 @@ namespace rcx
                     metal.add(layer, outline);
             }
 
-            // The wires a net's network has, whoever's network it keeps.
+            // R and C for each kind of wiring, on the layers that the options and
+            // these routes have wires on.
+            struct BothWires
+            {
+                Wires tree, route;
+            };
+            std::expected<BothWires, std::string> read_both_wires(const GlobalRoutes &routes) const
+            {
+                auto tree = read_wires(root_, technology_, estimate_.options, model_, Wiring::TREE, routes.layers());
+                if (!tree)
+                    return std::unexpected(tree.error());
+                // Without a route, a change to its factors changes nothing.
+                auto route = routes.empty() ? tree : read_wires(root_, technology_, estimate_.options, model_, Wiring::GLOBAL_ROUTE, routes.layers());
+                if (!route)
+                    return std::unexpected(route.error());
+                return BothWires{std::move(*tree), std::move(*route)};
+            }
+
+            // Where a net's wires go, and what gives their R and C.
+            struct NetWiring
+            {
+                Topology topology;
+                const Wires *wires = nullptr;
+            };
+            std::expected<NetWiring, std::string> wiring_of(Index net, std::span<const Terminal> terminals) const
+            {
+                const Saved &saved = *estimate_.saved;
+                const le::GlobalRouteData *data = root_.get_global_route(saved.routes.of(net));
+                if (!data)
+                    return NetWiring{tree_topology(terminals, saved.wires), &saved.wires};
+                return net_route(root_, flat_, net, *data, saved.route_wires)
+                    .and_then([&](const NetRoute &route) { return route_topology(terminals, saved.route_wires, route); })
+                    .transform([&](Topology &&topology) { return NetWiring{std::move(topology), &saved.route_wires}; })
+                    .transform_error([&](const std::string &error) {
+                        return std::format("the global route of net {} can't be used: {}", net_name(root_, flat_.net_occurrence(net)), error);
+                    });
+            }
+
+            // The wires a net's network has, whoever's network it keeps. None if
+            // its global route is wrong, which decide() says.
             std::vector<NearbyMetal::Piece> pieces_of(Index net) const
             {
                 const Saved &saved = *estimate_.saved;
                 const Members found = members_of(root_, flat_, *saved.pins, net);
                 if (found.kind != Wanted::Kind::NETWORK)
                     return {};
-                return saved.metal->pieces(wire_spans(found.terminals, saved.wires));
+                const auto wiring = wiring_of(net, found.terminals);
+                return wiring ? saved.metal->pieces(wire_spans(wiring->topology)) : std::vector<NearbyMetal::Piece>{};
             }
 
             // Brings the nearby metal up to date, and adds the nets whose
@@ -709,12 +787,23 @@ namespace rcx
                 return {};
             }
 
-            std::expected<void, std::string> start_again(Wires wires)
+            std::expected<void, std::string> start_again()
             {
                 Saved &saved = estimate_.saved.emplace();
                 saved.connectivity = connectivity_;
                 saved.layout = root_.get_design_layout(estimate_.design);
-                saved.wires = std::move(wires);
+                if (!estimate_.options.ignore_global_routes)
+                {
+                    auto routes = GlobalRoutes::read(root_, flat_, saved.layout);
+                    if (!routes)
+                        return std::unexpected(routes.error());
+                    saved.routes = std::move(*routes);
+                }
+                auto wires = read_both_wires(saved.routes);
+                if (!wires)
+                    return std::unexpected(wires.error());
+                saved.wires = std::move(wires->tree);
+                saved.route_wires = std::move(wires->route);
                 saved.pins.emplace(view_, flat_, saved.layout, saved.wires);
                 if (NearbyMetal::matters(saved.wires))
                     if (const auto started = start_metal(); !started)
@@ -751,18 +840,80 @@ namespace rcx
                 return {};
             }
 
+            // The network a net should have, from the database and the metal near
+            // its wires.
+            Wanted want(Index net) const
+            {
+                const Saved &saved = *estimate_.saved;
+                Members found = members_of(root_, flat_, *saved.pins, net);
+                Wanted wanted{.kind = found.kind, .shapeless_pins = found.shapeless_pins, .unplaced_ports = found.unplaced_ports, .error = {}};
+                if (found.kind != Wanted::Kind::NETWORK)
+                    return wanted;
+                const auto wiring = wiring_of(net, found.terminals);
+                if (!wiring)
+                {
+                    wanted.error = wiring.error();
+                    return wanted;
+                }
+                wanted.routed = saved.routes.of(net).valid();
+                // If the LEF gives no pitch, wires are as far apart as they are wide.
+                const WireLayer &lowest = saved.wires.layers[track_layer(saved.wires)];
+                const double far = kFarTracks * (lowest.pitch_um > 0.0 ? lowest.pitch_um : 2.0 * lowest.width_um) * saved.wires.dbu_per_um;
+                wanted.far_pins = std::size_t(std::ranges::count_if(wiring->topology.from_route, [&](std::int64_t distance) { return double(distance) > far; }));
+                std::vector<Member> &members = found.members;
+                const std::size_t pin_count = found.pin_count;
+                Network network = build_network(wiring->topology, *wiring->wires, estimate_.options.max_segment_um, saved.metal ? &*saved.metal : nullptr);
+                wanted.length = network.length;
+                le::NetParasiticsData &data = wanted.data;
+                data.rc_corner = estimate_.corner;
+                data.net = flat_.net_occurrence(net);
+                data.source = kSource;
+                data.node_count = int(network.nodes.size());
+                for (std::size_t i = 0; i < pin_count; ++i)
+                    data.node_pins.push_back(std::move(members[i].pin));
+                for (std::size_t i = pin_count; i < members.size(); ++i)
+                    data.node_ports.push_back(std::move(members[i].port));
+                const std::span<const std::uint32_t> nodes(network.terminal_nodes);
+                data.node_pin_index = nodes.first(pin_count);
+                data.node_port_index = nodes.subspan(pin_count);
+                std::vector<std::int64_t> x, y;
+                for (const le::Point &node : network.nodes)
+                {
+                    x.push_back(node.x);
+                    y.push_back(node.y);
+                }
+                data.node_x = x;
+                data.node_y = y;
+                data.res_a = network.res_a;
+                data.res_b = network.res_b;
+                data.res_ohms = network.ohms;
+                data.cap_node = network.ground_nodes;
+                data.cap_farads = network.ground_farads;
+                // To wires that aren't routed yet, so it names no other net: a
+                // timer can still treat it as coupling.
+                data.cc_node = network.coupling_nodes;
+                data.cc_farads = network.coupling_farads;
+                data.cc_other.resize(network.coupling_nodes.size());
+                data.cc_other_node = std::vector<std::uint32_t>(network.coupling_nodes.size(), 0);
+                assert(!le::edit::check_net_parasitics(root_, data));
+                return wanted;
+            }
+
             // Compares what each net has with what it should.
-            void decide(const std::vector<Index> &nets)
+            std::expected<void, std::string> decide(const std::vector<Index> &nets)
             {
                 const Saved &saved = *estimate_.saved;
                 std::vector<Wanted> wanted(nets.size());
                 in_parallel(nets.size(), [&](std::size_t i) {
-                    wanted[i] = want(root_, flat_, *saved.pins, saved.wires, saved.metal ? &*saved.metal : nullptr, estimate_.options, estimate_.corner, nets[i]);
+                    wanted[i] = want(nets[i]);
                     // Most are as they were: don't hold both.
                     const le::NetParasiticsData *have = root_.get_net_parasitics(saved.networks[nets[i]]);
                     if (have && wanted[i].kind == Wanted::Kind::NETWORK && same_network(*have, wanted[i].data))
                         wanted[i].data = {};
                 });
+                for (const Wanted &want : wanted)
+                    if (!want.error.empty())
+                        return std::unexpected(want.error);
 
                 Report &report = plan_.report;
                 report.model = estimate_.options.model;
@@ -793,6 +944,9 @@ namespace rcx
                     }
                     report.shapeless_pins += want.shapeless_pins;
                     report.unplaced_ports += want.unplaced_ports;
+                    report.routed += want.routed;
+                    report.unrouted += !want.routed && !saved.routes.empty();
+                    report.far_pins += want.far_pins;
                     length += want.length;
                     if (want.data.node_count == 0)
                     {
@@ -807,11 +961,26 @@ namespace rcx
                     plan_.write.push_back({.net = nets[i], .id = ours ? id : le::NetParasiticsId{}, .data = std::move(want.data)});
                 }
                 report.wire_um = double(length) / saved.wires.dbu_per_um;
+                report.no_global_route_factors = report.full && !saved.routes.empty() && model_ && !model_->route_factors.empty() && model_->global_route_factors.empty();
+                if (report.full && !estimate_.options.ignore_global_routes)
+                    report.block_routes = block_routes();
                 if (report.full && report.unplaced > 0)
                     report.unlinked = std::size_t(std::ranges::count_if(root_.get_layout_placements(saved.layout), [&](le::PlacementId id) {
                         const le::PlacementData &placement = *root_.get_placement(id);
                         return !placement.instance.valid() && !placement.physical_only;
                     }));
+                return {};
+            }
+
+            std::size_t block_routes() const
+            {
+                const Saved &saved = *estimate_.saved;
+                std::unordered_set<le::LayoutId> seen{saved.layout};
+                std::size_t found = 0;
+                for (const auto &[layout, transform] : saved.pins->layouts())
+                    if (seen.insert(layout).second)
+                        found += root_.get_layout_global_routes(layout).size();
+                return found;
             }
 
             const le::ext::ReadView &view_;
@@ -1138,6 +1307,8 @@ namespace rcx
         Estimate estimate{.options = options, .design = *design, .corner = corner, .design_name = {}, .corner_name = {}, .saved = std::nullopt};
         return Planner(view, estimate, *flat, technology_of(view), model).parts();
     }
+
+    std::uint32_t track_layer(const Wires &wires) { return std::min(wires.pairs.front().horizontal, wires.pairs.front().vertical); }
 
     le::TechnologyId technology_of(const le::ext::ReadView &view)
     {

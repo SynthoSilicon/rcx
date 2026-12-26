@@ -133,8 +133,9 @@ proc rcx::_run_block {what block end} {
 # Carries out a command of an rcx_model block, called from its own proc.
 # `kind` is what it adds, by the name that starts its arguments, or `units`.
 # A flag whose default is empty has to be given, except in a corner's block,
-# where what is left out is as in the model, and those in `optional`.
-proc rcx::_model_command {command kind arguments defaults {optional {}}} {
+# where what is left out is as in the model, and those in `optional`. A flag in
+# `switches` takes no value.
+proc rcx::_model_command {command kind arguments defaults {optional {}} {switches {}}} {
     set values {}
     if {$kind ne "units"} {
         set arguments [lassign $arguments name]
@@ -144,7 +145,11 @@ proc rcx::_model_command {command kind arguments defaults {optional {}}} {
         append command " $name"
         lappend values [rcx::_name [expr {$kind eq "corner" ? "rc_corner" : "layer"}] $name]
     }
-    dict for {flag value} [rcx::_options $command $arguments $defaults] {
+    dict for {flag value} [rcx::_options $command $arguments $defaults $switches] {
+        if {$flag in $switches} {
+            lappend values $value
+            continue
+        }
         if {$value eq "" && $flag ni $arguments && ($flag in $optional || ($kind in {layer via} && [rcx_in_corner_cmd]))} {
             lappend values ""
             continue
@@ -170,19 +175,19 @@ proc rcx::_model_command {command kind arguments defaults {optional {}}} {
 
 proc rcx_estimate {args} {
     rcx::_help rcx_estimate $args
-    set options [rcx::_options rcx_estimate $args [concat {-rc_corner {} -max_segment 50 -power_layers {}} $rcx::layer_defaults] {-replace}]
+    set options [rcx::_options rcx_estimate $args [concat {-rc_corner {} -max_segment 50 -power_layers {}} $rcx::layer_defaults] {-ignore_global_routes -replace}]
     dict with options {}
     if {![rcx::_is_number ${-max_segment}]} {
         error "rcx_estimate: -max_segment takes a length in microns, got \"${-max_segment}\""
     }
     rcx::_finish rcx_estimate [rcx_estimate_cmd [rcx::_name rc_corner ${-rc_corner}] ${-model} [rcx::_name rc_corner ${-model_corner}] \
         [rcx::_name layer ${-min_layer}] [rcx::_name layer ${-max_layer}] [rcx::_lengths rcx_estimate ${-pair_lengths}] \
-        [rcx::_power_layers rcx_estimate ${-power_layers}] ${-max_segment} ${-replace}]
+        [rcx::_power_layers rcx_estimate ${-power_layers}] ${-max_segment} ${-ignore_global_routes} ${-replace}]
     return [rcx_last_result_cmd]
 }
 register_command_help rcx_estimate \
-    "rcx_estimate \[-help\] \[-rc_corner name\] \[-model name\] \[-model_corner name\] \[-min_layer layer\] \[-max_layer layer\] \[-pair_lengths lengths\] \[-power_layers layers\] \[-max_segment um\] \[-replace\] - Estimates the RC of every net of the current layout" \
-    "Estimates the RC of every signal net of the current layout, or the only one, from where its cells are placed, before routing: a short wire tree over the net's pins, with the resistance and capacitance that the LEF, or a model made with rcx_model, gives its layers and vias. Writes a net_parasitics object for each net at an RC corner, which a timer such as sta reads, and returns the corner's token. One undo step. Nets that already have the right RC are left alone, as are nets whose RC came from something else, such as SPEF. rcx_update brings it up to date after an edit. Docs: ESTIMATES.md." \
+    "rcx_estimate \[-help\] \[-rc_corner name\] \[-model name\] \[-model_corner name\] \[-min_layer layer\] \[-max_layer layer\] \[-pair_lengths lengths\] \[-power_layers layers\] \[-max_segment um\] \[-ignore_global_routes\] \[-replace\] - Estimates the RC of every net of the current layout" \
+    "Estimates the RC of every signal net of the current layout, or the only one, from where its cells are placed, before routing: the wires of its global route if a router has put one in the layout, joined to its pins, or else a short wire tree over the pins, with the resistance and capacitance that the LEF, or a model made with rcx_model, gives its layers and vias. Writes a net_parasitics object for each net at an RC corner, which a timer such as sta reads, and returns the corner's token. One undo step. Nets that already have the right RC are left alone, as are nets whose RC came from something else, such as SPEF. rcx_update brings it up to date after an edit. Docs: ESTIMATES.md." \
     {
         {-rc_corner {type str required 0 description {The RC corner to write to, by name or token, made if there is none (default: the only one, or a new one called rcx)}}}
         {-model {type str required 0 description {The model to take R and C from, made with rcx_model (default: the LEF's values)}}}
@@ -192,6 +197,7 @@ register_command_help rcx_estimate \
         {-pair_lengths {type str required 0 description {Wires go on pairs of layers, one horizontal and one vertical. A branch of a net's tree this long, in microns, or longer goes on the next pair up: a rising list, one length for each pair after the first (default {15 120})}}}
         {-power_layers {type str required 0 description {A power grid that isn't drawn yet, for a model whose layers have tables: {layer width pitch} for each of its layers, in microns, where pitch is from one strap to the next, power or ground. On those layers it takes the place of the layout's special wiring (default: none, only what is drawn)}}}
         {-max_segment {type double required 0 description {Split wires into resistors no longer than this, in microns, 1 or more (default 50)}}}
+        {-ignore_global_routes {type flag required 0 description {Give every net a tree, as if the layout had no global routes}}}
         {-replace {type flag required 0 description {Also replace RC that came from something else, such as SPEF}}}
         {-help {type flag required 0 description {Show this usage message and return immediately}}}
     }
@@ -204,7 +210,7 @@ proc rcx_update {args} {
 }
 register_command_help rcx_update \
     "rcx_update \[-help\] - Brings the RC estimates up to date after edits" \
-    "Brings every estimate made with rcx_estimate in this session up to date, with the options it was made with, and its model as it is now. Only the nets that an edit reached are estimated again: those with a cell that moved, was swapped or was reconnected, or every net if the model or the layers changed. The result is the same as running rcx_estimate again. One undo step. Returns how many nets' RC changed." \
+    "Brings every estimate made with rcx_estimate in this session up to date, with the options it was made with, and its model as it is now. Only the nets that an edit reached are estimated again: those with a cell that moved, was swapped or was reconnected, or with another global route, or every net if the model or the layers changed. The result is the same as running rcx_estimate again. One undo step. Returns how many nets' RC changed." \
     {
         {-help {type flag required 0 description {Show this usage message and return immediately}}}
     }
@@ -339,13 +345,14 @@ register_command_help rcx_via \
 
 proc rcx_route_factors {args} {
     rcx::_help rcx_route_factors $args
-    rcx::_model_command rcx_route_factors route_factors $args {-resistance 1 -ground_capacitance 1 -coupling_capacitance 1}
+    rcx::_model_command rcx_route_factors route_factors $args {-resistance 1 -ground_capacitance 1 -coupling_capacitance 1} {} {-global_routes}
 }
 register_command_help rcx_route_factors \
-    "rcx_route_factors \[-help\] <name> \[-resistance <factor>\] \[-ground_capacitance <factor>\] \[-coupling_capacitance <factor>\] - Gives a model what to multiply a layer's estimates by" \
-    "In an rcx_model block, after the layer or via: what rcx_estimate multiplies the R and C of that layer's wires, or of that cut layer's vias, by, at every corner. An estimate can't see the detours and the extra vias that a router will make, and these make up for them on average. rcx_fit_route_factors finds them from finished designs. Docs: ROUTE_FACTORS.md." \
+    "rcx_route_factors \[-help\] <name> \[-global_routes\] \[-resistance <factor>\] \[-ground_capacitance <factor>\] \[-coupling_capacitance <factor>\] - Gives a model what to multiply a layer's estimates by" \
+    "In an rcx_model block, after the layer or via: what rcx_estimate multiplies the R and C of that layer's wires, or of that cut layer's vias, by, at every corner. An estimate can't see the detours and the extra vias that a router will make, and these make up for them on average. A global route has some of these already, so nets with one have factors of their own, given with -global_routes. rcx_fit_route_factors finds them from finished designs. Docs: ROUTE_FACTORS.md." \
     {
         {<name> {type str required 1 description {The routing layer or cut layer, as the LEF calls it}}}
+        {-global_routes {type flag required 0 description {For the nets whose estimates are from global routes, which don't use the others}}}
         {-resistance {type double required 0 description {Multiplies the resistance, above 0 (default 1)}}}
         {-ground_capacitance {type double required 0 description {Multiplies the capacitance to what doesn't switch, 0 or more (default 1)}}}
         {-coupling_capacitance {type double required 0 description {Multiplies the capacitance to other signals' wires, 0 or more (default 1). Not for a cut layer}}}
@@ -477,23 +484,23 @@ register_command_help rcx_read_test_layout \
 
 proc rcx_write_routed_nets {args} {
     rcx::_help rcx_write_routed_nets $args
-    if {[llength $args] % 2 == 0 || [string match -* [lindex $args 0]]} {
+    if {![llength $args] || [string match -* [lindex $args 0]]} {
         error "rcx_write_routed_nets: takes a file, then options with their values"
     }
     set options [lassign $args path]
-    set options [rcx::_options rcx_write_routed_nets $options [concat {-rc_corner {} -power_layers {}} $rcx::layer_defaults]]
+    set options [rcx::_options rcx_write_routed_nets $options [concat {-rc_corner {} -power_layers {}} $rcx::layer_defaults] {-ignore_global_routes}]
     dict with options {}
     if {${-model} eq ""} {
         error "rcx_write_routed_nets: needs -model"
     }
     rcx::_finish rcx_write_routed_nets [rcx_write_routed_nets_cmd $path [rcx::_name rc_corner ${-rc_corner}] ${-model} [rcx::_name rc_corner ${-model_corner}] \
         [rcx::_name layer ${-min_layer}] [rcx::_name layer ${-max_layer}] [rcx::_lengths rcx_write_routed_nets ${-pair_lengths}] \
-        [rcx::_power_layers rcx_write_routed_nets ${-power_layers}]]
+        [rcx::_power_layers rcx_write_routed_nets ${-power_layers}] ${-ignore_global_routes}]
     return $path
 }
 register_command_help rcx_write_routed_nets \
-    "rcx_write_routed_nets \[-help\] <filename> -model <name> \[-rc_corner name\] \[-model_corner name\] \[-min_layer layer\] \[-max_layer layer\] \[-pair_lengths lengths\] \[-power_layers layers\] - Writes a finished design's extracted RC beside its estimates" \
-    "For every signal net of the current layout, writes the R and C that an extractor found on its finished route, read with read_spef, and what rcx_estimate would give it from the placement alone, layer by layer and before any route factors. rcx_fit_route_factors takes such files, one for each design. Doesn't change the database. Returns the file. Docs: ROUTE_FACTORS.md." \
+    "rcx_write_routed_nets \[-help\] <filename> -model <name> \[-rc_corner name\] \[-model_corner name\] \[-min_layer layer\] \[-max_layer layer\] \[-pair_lengths lengths\] \[-power_layers layers\] \[-ignore_global_routes\] - Writes a finished design's extracted RC beside its estimates" \
+    "For every signal net of the current layout, writes the R and C that an extractor found on its finished route, read with read_spef, and what rcx_estimate would give it from the placement alone, layer by layer and before any route factors. If the layout has global routes, only the nets with one, and what rcx_estimate would give them from it. rcx_fit_route_factors takes such files, one for each design. Doesn't change the database. Returns the file. Docs: ROUTE_FACTORS.md." \
     {
         {<filename> {type file required 1 description {The file to write}}}
         {-model {type str required 1 description {The model to fit route factors for}}}
@@ -502,6 +509,7 @@ register_command_help rcx_write_routed_nets \
         {-min_layer {type str required 0 description {As for rcx_estimate: give the same ones there as here}}}
         {-max_layer {type str required 0 description {As for rcx_estimate}}}
         {-pair_lengths {type str required 0 description {As for rcx_estimate}}}
+        {-ignore_global_routes {type flag required 0 description {Every net from the placement alone, as if the layout had no global routes}}}
         {-power_layers {type str required 0 description {As for rcx_estimate, but rarely needed, as a finished design has its power grid}}}
         {-help {type flag required 0 description {Show this usage message and return immediately}}}
     }
@@ -522,7 +530,7 @@ proc rcx_fit_route_factors {args} {
 }
 register_command_help rcx_fit_route_factors \
     "rcx_fit_route_factors \[-help\] <model> -designs <files> \[-check <files>\] \[-report filename\] - Fits a model's route factors to finished designs, and reports the errors" \
-    "Finds the route factors that bring the estimates of finished designs closest to what an extractor found on their routes, and puts them in the model, in place of any that it has. rcx_update then brings the estimates made with it up to date, and rcx_write_model writes them too. Prints how far off each design's nets are, with the factors and without. Doesn't change the database. Returns the model's name. Docs: ROUTE_FACTORS.md." \
+    "Finds the route factors that bring the estimates of finished designs closest to what an extractor found on their routes, and puts them in the model, in place of any that it has. Files written with global routes give the factors for those (rcx_route_factors -global_routes), and leave the others as they are. rcx_update then brings the estimates made with it up to date, and rcx_write_model writes them too. Prints how far off each design's nets are, with the factors and without. Doesn't change the database. Returns the model's name. Docs: ROUTE_FACTORS.md." \
     {
         {<model> {type str required 1 description {The model, with the same values as when the files were written}}}
         {-designs {type str required 1 description {The files to fit to, from rcx_write_routed_nets}}}

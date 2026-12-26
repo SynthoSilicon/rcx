@@ -162,10 +162,8 @@ TEST(Network, ItsPartsAddUpToIt)
         for (std::size_t i = 0; i < 2 + random() % 8; ++i)
             terminals.push_back({{std::int64_t(random() % 30) * 1000, std::int64_t(random() % 30) * 1000}, std::uint32_t(random() % 5)});
         const Network network = build_network(terminals, wires, 7.0);
-        std::int64_t length = -1;
-        const std::vector<Rc> parts = network_parts(terminals, wires, 7.0, nullptr, length);
+        const std::vector<Rc> parts = network_parts(tree_topology(terminals, wires), wires, 7.0, nullptr);
         ASSERT_EQ(parts.size(), 9u); // five layers and the vias between them
-        EXPECT_EQ(length, network.length);
         Rc total;
         double um = 0.0;
         for (std::size_t i = 0; i < parts.size(); ++i)
@@ -176,7 +174,7 @@ TEST(Network, ItsPartsAddUpToIt)
             else
                 um += parts[i].ohms / wires.layers[i].ohms;
         }
-        EXPECT_NEAR(um, double(length) / 1000.0, 1e-9);
+        EXPECT_NEAR(um, double(network.length) / 1000.0, 1e-9);
         EXPECT_NEAR(total.ohms, sum(network.ohms), 1e-9);
         EXPECT_NEAR(total.ground_farads, sum(network.ground_farads), 1e-26);
         EXPECT_NEAR(total.coupling_farads, sum(network.coupling_farads), 1e-26);

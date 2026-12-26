@@ -1,6 +1,7 @@
 #pragma once
 // Finished designs, for the second fit: what the nets of one have in an
-// extractor's SPEF, beside what rcx estimates for them from the placement alone.
+// extractor's SPEF, beside what rcx estimates for them from the placement alone
+// or from their global routes.
 
 #include "rcx/estimate.hpp"
 
@@ -64,14 +65,22 @@ namespace rcx
         /// @brief The options that choose layers, as rcx_estimate takes them.
         /// Factors are only right for estimates with the same ones.
         std::string options;
-        /// @brief From one track of the lowest layer that wires go on to the next.
+        /// @brief The estimates are from global routes, which `routers` made: only
+        /// the nets that have one are here, and `unrouted` more have none.
+        bool from_routes = false;
+        std::vector<std::string> routers;
+        std::size_t unrouted = 0;
+        /// @brief From one track to the next on the lowest layer that the options
+        /// put wires on, and which of `layers` that is. A global route may go
+        /// lower.
         double track_um = 0.0;
+        std::uint32_t track_layer = 0;
         /// @brief What an estimate's R and C are split into: each routing layer,
         /// from the bottom, then the vias between each two, by the names of
         /// their cut layers.
         std::vector<std::string> layers;
         std::vector<std::vector<std::string>> vias;
-        /// @brief Which of `layers` wires go on.
+        /// @brief Which of `layers` wires go on, rising.
         std::vector<std::uint32_t> wire_layers;
         std::size_t part_count() const { return layers.size() + vias.size(); }
 
@@ -86,7 +95,8 @@ namespace rcx
         friend bool operator==(const RoutedNets &, const RoutedNets &) = default;
     };
 
-    /// @brief The nets of the current Layout's design. options.corner is the
+    /// @brief The nets of the current Layout's design: if it has global routes, and
+    /// the options don't say to ignore them, those with one. options.corner is the
     /// RcCorner that has the extractor's R and C; empty: the only one. It's an
     /// error if no net has any there. Changes nothing.
     std::expected<RoutedNets, std::string> routed_nets(le::ext::ExtensionContext &ctx, const Options &options);

@@ -13,8 +13,8 @@
 
 namespace rcx
 {
-    /// @brief Lengths are in tracks of the lowest layer that wires go on, so that
-    /// they suit any process. A net shorter than the first isn't in the fit or
+    /// @brief Lengths are in tracks of RoutedNets::track_layer, so that they suit
+    /// any process. A net shorter than the first isn't in the fit or
     /// the report, and one shorter than the second counts for less in the fit.
     inline constexpr double kLeastTracks = 10.0, kLongTracks = 150.0;
     /// @brief A factor beyond these means that the estimate has its wires on the
@@ -45,8 +45,10 @@ namespace rcx
     struct RouteFit
     {
         /// @brief The model it was given, with the factors in place of any that
-        /// it had, and the designs' SPEF files in its notes.
+        /// it had for this kind of wiring, and the designs' SPEF files in its notes.
         Model model;
+        /// @brief What the factors are for: the wiring that the designs' files have.
+        Wiring wiring = Wiring::TREE;
         PartFactors factors;
         /// @brief First those that were fitted.
         std::vector<FinishedDesign> designs;
@@ -54,6 +56,6 @@ namespace rcx
     /// @brief Fits a model's factors to the designs in files that
     /// write_routed_nets() wrote. Those in `check` aren't used for it. It's an
     /// error if one was written with other values of the model, or if two were
-    /// with other options.
+    /// with other options, or one with global routes and one without.
     std::expected<RouteFit, std::string> fit_route_factors(Model model, const std::vector<std::string> &fit, const std::vector<std::string> &check);
 }

@@ -70,21 +70,24 @@ namespace rcx
         }
 
         // Puts a model's R and C in place of the LEF's.
-        std::expected<void, std::string> use_model(Wires &wires, const Model &model, const Options &options)
+        std::expected<void, std::string> use_model(Wires &wires, const Model &model, const Options &options, Wiring wiring)
         {
             const auto name = choose_corner(model, options, {});
             if (!name)
                 return std::unexpected(name.error());
             const ModelCorner *corner = find(model.corners, *name);
-            const std::uint32_t top = std::max(wires.pairs.back().horizontal, wires.pairs.back().vertical);
+            std::uint32_t top = 0;
+            for (std::uint32_t i = 0; i < wires.layers.size(); ++i)
+                if (wires.has_wires(i))
+                    top = i;
             for (std::uint32_t i = 0; i < wires.layers.size(); ++i)
             {
                 WireLayer &wire = wires.layers[i];
                 std::optional<ModelLayer> layer = layer_at(model, corner, wire.name);
-                const bool used = std::ranges::any_of(wires.pairs, [&](const LayerPair &pair) { return pair.horizontal == i || pair.vertical == i; });
+                const bool used = wires.has_wires(i);
                 if (used && !layer)
                     return std::unexpected(std::format("model {} has no layer {}, which wires go on", model.name, wire.name));
-                wire.ohms = wire.ground_farads = wire.coupling_farads = 0.0;
+                wire.ohms = wire.ground_farads = wire.coupling_farads = wire.area_farads = 0.0;
                 if (!layer)
                     continue;
                 // Another process has other widths, and maybe the same names.
@@ -92,7 +95,7 @@ namespace rcx
                     return std::unexpected(std::format("model {} is for wires {:g} um wide on layer {}, and the LEF's are {:g} um", model.name,
                                                        layer->width_um, wire.name, wire.width_um));
                 wire.width_um = layer->width_um;
-                const RouteFactors factors = route_factors_of(model, wire.name);
+                const RouteFactors factors = route_factors_of(model, wire.name, wiring);
                 wire.ohms = layer->ohms * factors.resistance;
                 wire.ground_farads = layer->ground_femtofarads * factors.ground_capacitance * kFemtofarad;
                 wire.coupling_farads = layer->coupling_femtofarads * factors.coupling_capacitance * kFemtofarad;
@@ -116,7 +119,7 @@ namespace rcx
                         return std::unexpected(std::format("model {} has no via {}, which wires need", model.name, name));
                     if (!via)
                         continue;
-                    const RouteFactors factors = route_factors_of(model, name);
+                    const RouteFactors factors = route_factors_of(model, name, wiring);
                     wires.via_ohms[i] += via->ohms * factors.resistance;
                     wires.via_farads[i] += via->femtofarads * factors.ground_capacitance * kFemtofarad;
                 }
@@ -160,6 +163,12 @@ namespace rcx
         }
     }
 
+    bool Wires::has_wires(std::uint32_t layer) const
+    {
+        return std::ranges::binary_search(route_layers, layer) ||
+               std::ranges::any_of(pairs, [&](const LayerPair &pair) { return pair.horizontal == layer || pair.vertical == layer; });
+    }
+
     const LayerPair &Wires::pair_for(std::int64_t length) const
     {
         const auto above = std::ranges::upper_bound(pairs, length, {}, &LayerPair::min_length);
@@ -185,7 +194,7 @@ namespace rcx
     }
 
     std::expected<Wires, std::string> read_wires(const le::Root &root, le::TechnologyId technology, const Options &options,
-                                                 const std::optional<Model> &model)
+                                                 const std::optional<Model> &model, Wiring wiring, std::span<const le::LayerId> route_layers)
     {
         const le::TechnologyData *data = root.get_technology(technology);
         if (!data)
@@ -227,6 +236,7 @@ namespace rcx
                 // segments it's split into.
                 wire.ground_farads = layer.cap_multiplier.value_or(1.0) *
                                      (layer.capacitance.value_or(0.0) * wire.width_um + 2.0 * layer.edge_cap.value_or(0.0)) * kPicofarad;
+                wire.area_farads = layer.cap_multiplier.value_or(1.0) * layer.capacitance.value_or(0.0) * kPicofarad;
             }
             wires.layers.push_back(std::move(wire));
         }
@@ -289,8 +299,22 @@ namespace rcx
         if (wires.pairs.empty())
             return std::unexpected(std::format("there are no two neighbouring routing layers from {} to {}, one horizontal and one vertical",
                                                wires.layers[lowest].name, wires.layers[highest].name));
+        for (const le::LayerId id : route_layers)
+        {
+            // One that isn't a routing layer here is an error for the nets whose
+            // route is on it.
+            const auto layer = std::ranges::find(wires.layers, id, &WireLayer::id);
+            if (layer == wires.layers.end() || wires.has_wires(std::uint32_t(layer - wires.layers.begin())))
+                continue;
+            wires.route_layers.push_back(std::uint32_t(layer - wires.layers.begin()));
+            if (!model)
+                if (const auto checked = check(*layer); !checked)
+                    return std::unexpected(checked.error() + ", and global routes use it");
+        }
+        std::ranges::sort(wires.route_layers);
+        wires.route_layers.erase(std::ranges::unique(wires.route_layers).begin(), wires.route_layers.end());
         if (model)
-            if (const auto used = use_model(wires, *model, options); !used)
+            if (const auto used = use_model(wires, *model, options, wiring); !used)
                 return std::unexpected(used.error());
         if (const auto checked = check_power_layers(wires, options); !checked)
             return std::unexpected(checked.error());

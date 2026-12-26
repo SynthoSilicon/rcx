@@ -5,7 +5,8 @@ current layout, or the only one, at one RC corner. `rcx_update` brings them up
 to date after an edit. Neither needs routing or SPEF, only the LEF, the
 netlist and a placement, and a [model](MODEL_FILES.md) of the process if the
 LEF's R and C won't do. After `read_def`, run `link`, which matches the placed
-cells to the netlist.
+cells to the netlist. If a global router has been run, its routes take the place
+of the trees that rcx would make: see [below](#global-routes).
 
 ## A net
 
@@ -99,6 +100,47 @@ On those layers they take the place of what is drawn.
 Not counted: vias, metal inside cells, metal fill, and the wires of nets that have
 no estimate.
 
+## Global routes
+
+rcx has no router of its own. If another extension, or a script, has put global
+routes in the layout (Layout Engine's `global_route` objects, one for a net), a
+net with one gets the RC of that route instead of a tree's. This needs no
+option. `-ignore_global_routes` gives every net a tree all the same.
+
+- **The wires** are the route's, on its layers, which may be any routing layers,
+  whatever `-min_layer`, `-max_layer` and `-pair_lengths` say. Wires that lie on
+  top of each other on one layer count once. Those that touch are joined, and
+  layers are joined where the route has vias. A loop stays a loop.
+- **Wires move to their pins.** A global router draws wires through the middles of
+  its grid cells, and the pins in those cells are to the sides. So each straight
+  run of wires with pins beside it moves sideways, to where it and the wires that
+  meet it are shortest, but no further than its pins. A run with no pins beside it
+  stays where the router put it, such as the far side of a detour. Wires that
+  lead to nothing are left out.
+- **The pins** aren't in a global route. Each gets a wire to the nearest point of
+  the moved wires, or of another pin that is nearer, on the pair of layers that a
+  tree's branch of that length would have, and vias up or down to it.
+- **A wire's width** is what the route gives it, or else that of the net's
+  non-default rule, or else the layer's own. R is in proportion to it. With the
+  LEF's values so is the part of the C that is the area's. A model's C is for the
+  layer's own width, so that of a wider wire is a little low.
+- **A via** with several cuts has the R of one divided by them, and their C.
+- **Nearby metal** has the wires of the routes in it, on the layers and about in
+  the places where the router put them. That is the point of using them: where a
+  router spreads wires out, coupling falls.
+- **Route factors** are the model's for global routes, which are apart from those
+  for trees: a global route has some of the router's detours and layers in it
+  already. See [ROUTE_FACTORS.md](ROUTE_FACTORS.md#global-routes).
+
+A net without a route, such as one within a single grid cell, gets a tree. The
+command says how many nets have which. It also counts the pins that are over 100
+tracks from their net's route: moving a cell doesn't change a route, so that one
+may be out of date and need routing again. A route that is broken, such as one in
+two pieces, or two routes for one net, is an error that names the net.
+
+Only the global routes of the current layout are used. Those in the layouts of
+placed blocks aren't, and are counted.
+
 ## Options
 
 | Option | Default |
@@ -111,6 +153,7 @@ no estimate.
 | `-pair_lengths` | `{15 120}`: the branch lengths, in microns, that move a branch to the next pair up. A process with more pairs can have more |
 | `-power_layers` | none: the power grid is what the layout has. See above |
 | `-max_segment` | 50 um; at least 1 |
+| `-ignore_global_routes` | off: a net with a [global route](#global-routes) gets that one's RC |
 | `-replace` | off: nets that already have RC from something else, such as SPEF, keep it |
 
 If a layer it needs lacks a value, `rcx_estimate` says which. Set it with
@@ -184,6 +227,9 @@ run. What each kind of edit costs:
 |---|---|
 | a cell moved, turned, placed, unplaced, swapped, added or removed | the nets on it |
 | a pin reconnected, or a net's use changed | the nets it leaves and joins |
+| a net's global route made, changed or deleted, or its non-default rule | that net |
+| many global routes made at once, or the first or last on a layer that the options don't use | all |
+| a non-default rule's widths, if there are global routes | all |
 | rcx's own RC changed or deleted by something else, or by undo | that net |
 | a top port moved, renamed or reconnected | the nets with top ports |
 | special wiring drawn, changed or deleted, with a model that has tables | the nets near it |
@@ -201,7 +247,9 @@ On a design of a million cells, on a desktop PC, the first estimate takes about
 millisecond. With a model that has tables the first estimate takes 3 to 4
 seconds, and an update has more nets to do: after moving one cell by up to
 20 um, about 280 nets in 4 milliseconds, and after moving 1,000 cells, 240,000
-nets in about a second.
+nets in about a second. With a global route for every net the first estimate takes
+up to twice as long, and an update after one route changes as long as after moving
+a cell.
 
 A net whose RC comes out the same isn't written, so a timer listening for
 changes times only what changed.
@@ -220,9 +268,11 @@ RC corners and parasitics aren't saved by `write_db`, nor are models. After
 - What is near a wire, unless a model has a table for its layer: otherwise the
   layer's capacitance is one number for all surroundings.
 - Metal fill.
-- Congestion: a router may detour or use other layers. A model's
-  [route factors](ROUTE_FACTORS.md) make up for this on average.
-- Wider wires and spacing rules on chosen nets.
+- Congestion, unless a router has made [global routes](#global-routes): it may
+  detour or use other layers. A model's [route factors](ROUTE_FACTORS.md) make up
+  for this on average.
+- Wider wires on chosen nets, unless they have global routes, and their spacing
+  rules.
 - Power and ground nets, and nets with one pin.
 - Nets with an unplaced cell: they get no RC, and the command says how many.
 

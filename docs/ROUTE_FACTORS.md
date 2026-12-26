@@ -54,6 +54,9 @@ A net's R is all its resistances added up. Its ground C is what the SPEF has to
 ground, to the power grid and to nets that aren't in the file. Its coupling C is
 what it has to other signals, each counted once.
 
+If the layout has [global routes](ESTIMATES.md#global-routes), the estimates are
+from those instead: see [below](#global-routes).
+
 The file is text and says what each column is. **It has the names of nets, and
 their R and C.**
 
@@ -114,6 +117,23 @@ rcx_model n45 {
 
 They can be written by hand too: see [MODEL_FILES.md](MODEL_FILES.md#route-factors).
 
+### Global routes
+
+An estimate from a global route has some of what the factors make up for: the
+router's detours and its choice of layers. So a model has a second set of factors
+for nets with one, and without it they use 1, which `rcx_estimate` says if the
+model has the first set.
+
+To fit them, run the global router on the finished design's placement before
+`rcx_write_routed_nets`. The file then has only the nets with a route, and what
+an estimate from it gives them. `rcx_fit_route_factors`, given such files, fits
+the second set and leaves the first as it is. It's an error to give it both kinds
+at once. With `-ignore_global_routes` the file is as if there were no routes, so
+that one session can write both.
+
+These factors are for the pair of routers: the global one, whose name the file
+and the model's comment have, and the one that finished the designs.
+
 ## 3. The error report
 
 The command prints how far off each design's nets are, without the factors and
@@ -167,6 +187,7 @@ What to look for:
 The report is for taking away from where a process's data has to stay. It has
 errors in %, and:
 
+- whether the estimates are from global routes;
 - how many nets a design has, as "1,000 to 10,000", and what share were left out;
 - which share of the nets is in each class of length, in tracks, and on each
   layer;
@@ -174,7 +195,8 @@ errors in %, and:
 
 It has no R or C, no value of the model, no size in microns, and no name of a
 layer, net, design, corner or file. Layers have numbers, from the lowest that
-signals use, and designs in the order that they were given. What the command
+signals use, and designs in the order that they were given, and a global router's
+name isn't in it. What the command
 prints above the report, which names go with the numbers and what the factors
 are, isn't in the file.
 
@@ -209,6 +231,26 @@ to, they help resistance only. The three called gcd are small, with some 20 long
 nets each. Short nets gain little. What is left differs from net to net and from
 design to design, which a factor for a layer can't correct. Expect more if the
 factors were fitted to another router's designs.
+
+The same designs with the global routes that OpenROAD made for them, and factors
+fitted to the same ones. Both columns are with factors:
+
+| Design | | Capacitance, trees | global routes | Resistance, trees | global routes |
+|---|---|---|---|---|---|
+| 45 nm aes | fitted | 10.1 (-3.8) | 8.2 (-1.0) | 14.4 (-0.2) | 6.0 (-1.9) |
+| 45 nm dynamic_node | fitted | 9.4 (-2.6) | 8.0 (+0.9) | 20.7 (+6.5) | 6.2 (-0.4) |
+| 45 nm ibex | kept out | 10.1 (-5.2) | 7.1 (+1.0) | 14.6 (-2.1) | 5.2 (-0.8) |
+| 45 nm gcd | kept out | 6.2 (-0.8) | 7.8 (+1.2) | 6.3 (-1.2) | 6.4 (-1.7) |
+| 130 nm aes | fitted | 10.3 (-0.1) | 9.7 (-1.2) | 15.0 (-0.5) | 12.5 (-2.3) |
+| 130 nm riscv32i | kept out | 12.9 (-5.0) | 9.1 (-2.2) | 16.7 (+8.8) | 15.4 (-5.1) |
+| 130 nm gcd | kept out | 13.1 (-7.1) | 13.4 (-2.3) | 24.9 (+15.6) | 20.9 (+3.2) |
+| 7 nm aes | fitted | 9.9 (-1.4) | 8.8 (-2.8) | 13.2 (-0.1) | 9.0 (-1.2) |
+| 7 nm uart | kept out | 10.0 (+2.6) | 12.4 (+5.5) | 9.2 (-2.0) | 7.6 (-0.2) |
+| 7 nm gcd | kept out | 14.4 (-4.7) | 10.0 (-3.0) | 11.3 (-2.4) | 7.6 (+1.4) |
+
+Resistance gains most, as the layers are the router's. These are the routes that
+the designs were finished from. A router that is given others, or makes its own,
+follows them less, and the gain is smaller by as much as it does.
 
 ## In C++
 
