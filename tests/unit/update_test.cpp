@@ -973,8 +973,9 @@ TEST(Update, ItsCornerIsRenamed)
 // Everything at once.
 
 // `metal`: with a model whose capacitance depends on nearby metal, on a die
-// small enough for the nets to be near each other, and straps.
-static void random_edits(bool metal)
+// small enough for the nets to be near each other, and straps. `routes`: with
+// global routes, which come and go, and a rule for the widths of their wires.
+static void random_edits(bool metal, bool routes)
 {
     const Options options{.model = metal ? "dense" : ""};
     const std::int64_t side = metal ? 60 : 300;
@@ -1004,6 +1005,45 @@ static void random_edits(bool metal)
             const std::vector<le::PinId> pins = chip.session.read().root().get_instance_pins(cells[below(cells.size())]);
             ok(chip.session.write("edit").update_pin(pins[below(pins.size())], {.net = nets[below(nets.size())]}));
         };
+        const le::NonDefaultRuleId rule = chip.rule("wide", {{3, 200}, {5, 300}});
+        const auto edit_routes = [&] {
+            le::WriteView view = chip.session.write("edit");
+            const le::Root &root = view.root();
+            const std::vector<le::GlobalRouteId> all = root.get_layout_global_routes(chip.layout);
+            const le::NetId net = nets[below(nets.size())];
+            const bool free = std::ranges::none_of(all, [&](le::GlobalRouteId id) { return root.get_global_route(id)->net.id == net; });
+            const auto made = [&](le::NetId of) { return chip.route_data(root, {of, {}}, random_shape(random, side)); };
+            switch (below(8))
+            {
+            case 0:
+            case 1:
+            case 2:
+                if (free)
+                    ok(view.create_global_route(made(net)));
+                break;
+            case 3:
+                if (free)
+                    ok(view.create_global_route_batch({made(net)}));
+                break;
+            case 4:
+                if (!all.empty())
+                    ok(view.update_global_route(all[below(all.size())], Chip::changes_to(made(net))));
+                break;
+            case 5:
+                if (!all.empty() && free)
+                    ok(view.update_global_route(all[below(all.size())], {.net = le::OccurrenceOf<le::NetId>{net, {}}}));
+                break;
+            case 6:
+                if (!all.empty())
+                    ok(view.delete_global_route(all[below(all.size())]));
+                break;
+            case 7:
+                if (below(4) == 0)
+                    ok(view.update_non_default_rule_layer(root.get_non_default_rule_layers(rule).front(), {.width = 100 * std::int64_t(1 + below(3))}));
+                else
+                    ok(view.update_net(net, {.non_default_rule = below(2) ? rule : le::NonDefaultRuleId{}}));
+            }
+        };
         const auto placement_of = [&](le::InstanceId cell) {
             const auto placements = chip.session.read().root().get_instance_placements(cell);
             return placements.empty() ? le::PlacementId{} : placements.front();
@@ -1023,6 +1063,11 @@ static void random_edits(bool metal)
         {
             for (std::size_t edits = 1 + below(4); edits > 0; --edits)
             {
+                if (routes && below(2))
+                {
+                    edit_routes();
+                    continue;
+                }
                 const std::size_t cell = below(cells.size());
                 switch (below(metal ? 14 : 12))
                 {
@@ -1100,21 +1145,23 @@ static void random_edits(bool metal)
             if (testing::Test::HasFailure())
                 return;
         }
-        EXPECT_GT(partial, 30u);
+        EXPECT_GT(partial, routes ? 20u : 30u);
     }
 }
 
-TEST(Update, RandomEditsEqualEstimatingAgain) { random_edits(false); }
-TEST(Update, RandomEditsNearMetalEqualEstimatingAgain) { random_edits(true); }
+TEST(Update, RandomEditsEqualEstimatingAgain) { random_edits(false, false); }
+TEST(Update, RandomEditsNearMetalEqualEstimatingAgain) { random_edits(true, false); }
+TEST(Update, RandomEditsWithGlobalRoutesEqualEstimatingAgain) { random_edits(false, true); }
+TEST(Update, RandomEditsWithGlobalRoutesNearMetalEqualEstimatingAgain) { random_edits(true, true); }
 
-static void random_edits_of_every_kind(bool metal)
+static void random_edits_of_every_kind(bool metal, bool routes)
 {
     const Options options{.model = metal ? "dense" : ""};
     // On a design with a block that occurs twice in the top's Layout, one
     // with a Layout of its own that's placed twice, and cells whose box comes
     // from their Abstract's SIZE, its boundary or their Layout. An edit that's
     // refused changes nothing.
-    std::size_t partial = 0;
+    std::size_t partial = 0, errors = 0;
     for (unsigned seed = 0; seed < 60; ++seed)
     {
         SCOPED_TRACE("seed " + std::to_string(seed));
@@ -1210,6 +1257,32 @@ static void random_edits_of_every_kind(bool metal)
         if (metal)
             for (const le::LayoutId in : layouts)
                 chip.strap(in, "M4", {{0, 0}, {15000, 5000}});
+
+        // Of any net, by one of its names in the top: two may be for one net.
+        const auto edit_routes = [&] {
+            le::WriteView view = chip.session.write("edit");
+            const le::Root &root = view.root();
+            const std::vector<le::GlobalRouteId> all = root.get_layout_global_routes(chip.layout);
+            le::OccurrenceOf<le::NetId> net{any(root.get_net_ids()), {}};
+            if (root.get_net(net.id)->schematic != chip.schematic)
+            {
+                std::vector<le::InstanceId> blocks;
+                for (const le::InstanceId id : root.get_schematic_instances(chip.schematic))
+                    if (root.get_design_schematic(root.get_instance(id)->reference_design) == root.get_net(net.id)->schematic)
+                        blocks.push_back(id);
+                if (blocks.empty())
+                    return;
+                net.occurrence = {{any(blocks)}};
+            }
+            if (all.empty() || below(3) == 0)
+                ok(view.create_global_route(chip.route_data(root, net, random_shape(random, 200))));
+            else if (below(3) == 0)
+                ok(view.update_global_route(any(all), {.net = net}));
+            else if (below(3) == 0)
+                ok(view.delete_global_route(any(all)));
+            else
+                ok(view.update_global_route(any(all), Chip::changes_to(chip.route_data(root, net, random_shape(random, 200)))));
+        };
 
         const auto edit = [&] {
             le::WriteView view = chip.session.write("edit");
@@ -1323,7 +1396,9 @@ static void random_edits_of_every_kind(bool metal)
         for (int round = 0; round < 60; ++round)
         {
             for (std::size_t edits = 1 + below(3); edits > 0; --edits)
-                if (below(8))
+                if (routes && below(3) == 0)
+                    edit_routes();
+                else if (below(8))
                     edit();
                 else
                 {
@@ -1331,14 +1406,31 @@ static void random_edits_of_every_kind(bool metal)
                     if (chip.session.read().root().get_rc_corner_ids().empty() || below(3) == 0)
                         ok(chip.session.write().redo());
                 }
-            partial += !ok(update(chip.ctx)).front().full;
+            // Two for one net are an error, however one looks.
+            auto reports = update(chip.ctx);
+            while (!reports && routes)
+            {
+                ++errors;
+                EXPECT_FALSE(estimate(chip.fresh, options)) << reports.error();
+                {
+                    le::WriteView view = chip.session.write("edit");
+                    const std::vector<le::GlobalRouteId> all = view.root().get_layout_global_routes(chip.layout);
+                    ASSERT_FALSE(all.empty()) << reports.error();
+                    ok(view.delete_global_route(any(all)));
+                }
+                reports = update(chip.ctx);
+            }
+            partial += !ok(reports).front().full;
             chip.expect_right(options);
             if (testing::Test::HasFailure())
                 return;
         }
     }
     EXPECT_GT(partial, 1000u);
+    EXPECT_EQ(errors > 0, routes);
 }
 
-TEST(Update, RandomEditsOfEveryKind) { random_edits_of_every_kind(false); }
-TEST(Update, RandomEditsOfEveryKindNearMetal) { random_edits_of_every_kind(true); }
+TEST(Update, RandomEditsOfEveryKind) { random_edits_of_every_kind(false, false); }
+TEST(Update, RandomEditsOfEveryKindNearMetal) { random_edits_of_every_kind(true, false); }
+TEST(Update, RandomEditsOfEveryKindWithGlobalRoutes) { random_edits_of_every_kind(false, true); }
+TEST(Update, RandomEditsOfEveryKindWithGlobalRoutesNearMetal) { random_edits_of_every_kind(true, true); }

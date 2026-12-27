@@ -84,7 +84,14 @@ for what the router adds on average:
 vias, by them, whichever way the layer's C is given and at every corner. One that
 is left out is 1. A cut layer has no coupling. `rcx_report_layers` prints R and C
 with the factors in them, and those for a table in a column of their own.
-`rcx_fit_route_factors` finds them from finished designs:
+Nets whose estimates are from [global routes](ESTIMATES.md#global-routes) have
+factors of their own, and don't use these. They are given with `-global_routes`:
+
+```tcl
+    rcx_route_factors metal3 -global_routes -resistance 1.02 -ground_capacitance 0.99 -coupling_capacitance 0.97
+```
+
+`rcx_fit_route_factors` finds both kinds from finished designs:
 [ROUTE_FACTORS.md](ROUTE_FACTORS.md).
 
 ## Names and Tcl

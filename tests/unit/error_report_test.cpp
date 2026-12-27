@@ -140,6 +140,25 @@ TEST(ErrorReport, HasNothingElseInIt)
     EXPECT_EQ(error_report(fit), text);
 }
 
+TEST(ErrorReport, OfGlobalRoutes)
+{
+    // The router's name isn't in it, and how many nets it left out is a share.
+    RouteFit fit = three_nets();
+    EXPECT_TRUE(error_report(fit).starts_with("rcx error report: estimates before routing\n"));
+    EXPECT_TRUE(error_report(fit).contains("\nLayer 1 is the lowest that signals use. Lengths are in tracks of it. ")) << error_report(fit);
+    RoutedNets &nets = fit.designs[0].nets;
+    fit.wiring = Wiring::GLOBAL_ROUTE;
+    nets.from_routes = true;
+    nets.routers = {"SecretRouter"};
+    nets.unrouted = 20;
+    nets.wire_layers = {0, 1, 2, 3};
+    const std::string text = error_report(fit);
+    EXPECT_TRUE(text.starts_with("rcx error report: estimates from global routes\n")) << text;
+    EXPECT_TRUE(text.contains(" Lengths are in tracks of layer 2. ")) << text;
+    EXPECT_TRUE(text.contains(": under 100 nets, 37.5% of them without RC from the extractor, 50.0% without a global route and 2.5% with a cell that isn't placed\n")) << text;
+    EXPECT_FALSE(text.contains("Secret"));
+}
+
 TEST(ErrorReport, ADesignWithNoNets)
 {
     RouteFit fit = three_nets();

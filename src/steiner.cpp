@@ -222,12 +222,18 @@ namespace rcx
         return edges;
     }
 
+    detail::Edges detail::spanning_tree(std::span<const le::Point> points)
+    {
+        return points.size() <= kSmallNet ? spanning_tree_small(points) : spanning_tree_large(points);
+    }
+
+    void share_wire(Tree &tree) { Merger(tree).run(); }
+
     Tree steiner_tree(std::span<const le::Point> points)
     {
-        Tree tree{.points = {points.begin(), points.end()}, .edges = {}};
-        tree.edges = points.size() <= detail::kSmallNet ? detail::spanning_tree_small(points) : detail::spanning_tree_large(points);
+        Tree tree{.points = {points.begin(), points.end()}, .edges = detail::spanning_tree(points)};
         if (points.size() > 2)
-            Merger(tree).run();
+            share_wire(tree);
         return tree;
     }
 

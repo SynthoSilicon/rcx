@@ -5,12 +5,17 @@
 #include "rcx/estimate.hpp"
 #include "rcx/model.hpp"
 
+#include <le/global_route.hpp>
 #include <le/parasitics.hpp>
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
+#include <cstdint>
 #include <map>
+#include <optional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -111,6 +116,57 @@ namespace rcx::test
             layer.ground_femtofarads = 0.11;
         }
         return model;
+    }
+
+    // A global route's wires and vias, by the layers' numbers and in dbu.
+    struct RouteWire
+    {
+        int layer;
+        le::Point from, to;
+        std::optional<std::int64_t> width = std::nullopt;
+    };
+    struct RouteVia
+    {
+        int lower, upper;
+        le::Point at;
+        unsigned cuts = 1;
+    };
+    struct RouteShape
+    {
+        std::vector<RouteWire> wires;
+        std::vector<RouteVia> vias;
+    };
+
+    // Any global route in one piece, on M1 to M7 and a grid of 1 um: with
+    // branches, crossings, loops, and wires the wrong way for their layer.
+    inline RouteShape random_shape(std::mt19937 &random, std::int64_t side_um)
+    {
+        const auto below = [&](std::int64_t n) { return std::int64_t(random() % std::uint64_t(n)); };
+        RouteShape shape;
+        std::vector<std::pair<int, le::Point>> ends{{int(1 + below(7)), {below(side_um) * 1000, below(side_um) * 1000}}};
+        while (shape.wires.empty() || below(6) > 0)
+        {
+            const auto [layer, at] = ends[std::size_t(below(std::int64_t(ends.size())))];
+            if (below(3) == 0)
+            {
+                const int other = int(1 + below(7));
+                if (other == layer)
+                    continue;
+                shape.vias.push_back({.lower = std::min(layer, other), .upper = std::max(layer, other), .at = at, .cuts = unsigned(1 + below(3))});
+                ends.emplace_back(other, at);
+                continue;
+            }
+            le::Point to = at;
+            (below(2) ? to.x : to.y) = below(side_um) * 1000;
+            if (to == at)
+                continue;
+            shape.wires.push_back({.layer = layer, .from = at, .to = to});
+            ends.emplace_back(layer, to);
+        }
+        if (below(4) == 0)
+            for (RouteWire &wire : shape.wires)
+                wire.width = 100 * (1 + below(3));
+        return shape;
     }
 
     // 1000 dbu per micron. Routing layers M1 to M8: odd ones horizontal, even
@@ -300,6 +356,55 @@ namespace rcx::test
             return ok(view.create_shape(std::move(data)));
         }
 
+        // A net's global route, as a router would make it.
+        le::GlobalRouteData route_data(const le::Root &root, const le::OccurrenceOf<le::NetId> &net, const RouteShape &shape, le::LayoutId in = {})
+        {
+            le::ext::GlobalRouteBuilder route;
+            const auto layer = [&](int number) { return layers.at("M" + std::to_string(number)); };
+            for (const RouteWire &wire : shape.wires)
+                route.add_wire(layer(wire.layer), wire.from, wire.to, wire.width);
+            for (const RouteVia &via : shape.vias)
+                route.add_via(layer(via.lower), layer(via.upper), via.at, via.cuts);
+            return ok(route.data(root, in.valid() ? in : layout, net, "router"));
+        }
+        le::GlobalRouteId route(const le::OccurrenceOf<le::NetId> &net, const RouteShape &shape, le::LayoutId in = {})
+        {
+            le::WriteView view = session.write("edit");
+            return ok(view.create_global_route(route_data(view.root(), net, shape, in)));
+        }
+        le::GlobalRouteId route(le::NetId net, const RouteShape &shape) { return route(le::OccurrenceOf<le::NetId>{net, {}}, shape); }
+        // Gives it other wires and vias.
+        static le::GlobalRouteChanges changes_to(const le::GlobalRouteData &data)
+        {
+            return {.layers = data.layers,
+                    .wire_layer = data.wire_layer,
+                    .wire_x1 = data.wire_x1,
+                    .wire_y1 = data.wire_y1,
+                    .wire_x2 = data.wire_x2,
+                    .wire_y2 = data.wire_y2,
+                    .wire_width = data.wire_width,
+                    .via_x = data.via_x,
+                    .via_y = data.via_y,
+                    .via_from = data.via_from,
+                    .via_to = data.via_to,
+                    .via_cuts = data.via_cuts};
+        }
+        void reroute(le::GlobalRouteId id, const RouteShape &shape)
+        {
+            le::WriteView view = session.write("edit");
+            ok(view.update_global_route(id, changes_to(route_data(view.root(), view.root().get_global_route(id)->net, shape))));
+        }
+
+        // A rule that gives some layers a width, in dbu.
+        le::NonDefaultRuleId rule(const std::string &name, const std::vector<std::pair<int, std::int64_t>> &widths)
+        {
+            le::WriteView view = session.write("edit");
+            const le::NonDefaultRuleId id = ok(view.create_non_default_rule({.technology = technology, .name = name}));
+            for (const auto &[layer, width] : widths)
+                ok(view.create_non_default_rule_layer({.non_default_rule = id, .layer_name = "M" + std::to_string(layer), .width = width}));
+            return id;
+        }
+
         // rcx's network of a net of the top, at the only corner.
         std::optional<le::NetParasiticsData> network(le::NetId net, const le::Occurrence &occurrence = {})
         {
@@ -322,6 +427,15 @@ namespace rcx::test
         {
             double total = 0.0;
             for (const double value : network.cap_farads)
+                total += value;
+            return total;
+        }
+
+        double ohms(le::NetId net)
+        {
+            const auto data = network(net);
+            double total = 0.0;
+            for (const double value : data ? std::vector<double>(data->res_ohms.begin(), data->res_ohms.end()) : std::vector<double>{-1.0})
                 total += value;
             return total;
         }

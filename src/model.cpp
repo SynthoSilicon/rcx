@@ -138,24 +138,24 @@ namespace rcx
         return checked;
     }
 
-    std::expected<void, std::string> add_route_factors(Model &model, RouteFactors factors)
+    std::expected<void, std::string> add_route_factors(Model &model, RouteFactors factors, Wiring wiring)
     {
         const bool via = find(model.vias, factors.name) != nullptr;
         if (!via && !find(model.layers, factors.name))
             return std::unexpected(std::format("the model has no layer or via {}: give it first", factors.name));
-        if (find(model.route_factors, factors.name))
-            return std::unexpected(std::format("the model has route factors for {} already", factors.name));
+        if (find(model.factors(wiring), factors.name))
+            return std::unexpected(std::format("the model has route factors for {}{} already", factors.name, wiring == Wiring::TREE ? "" : ", for global routes,"));
         if (via && factors.coupling_capacitance != 1.0)
             return std::unexpected("a via has no coupling capacitance: all of it is to ground");
         return check_value("its resistance factor", factors.resistance)
             .and_then([&] { return check_value("its ground capacitance factor", factors.ground_capacitance, true); })
             .and_then([&] { return check_value("its coupling capacitance factor", factors.coupling_capacitance, true); })
-            .transform([&] { model.route_factors.push_back(std::move(factors)); });
+            .transform([&] { model.factors(wiring).push_back(std::move(factors)); });
     }
 
-    RouteFactors route_factors_of(const Model &model, const std::string &name)
+    RouteFactors route_factors_of(const Model &model, const std::string &name, Wiring wiring)
     {
-        const RouteFactors *found = find(model.route_factors, name);
+        const RouteFactors *found = find(model.factors(wiring), name);
         return found ? *found : RouteFactors{.name = name};
     }
 
@@ -219,9 +219,10 @@ namespace rcx
         for (ModelVia &via : model.vias)
             if (const auto added = add_via(checked, std::move(via)); !added)
                 return added;
-        for (RouteFactors &factors : model.route_factors)
-            if (const auto added = add_route_factors(checked, std::move(factors)); !added)
-                return added;
+        for (const Wiring wiring : {Wiring::TREE, Wiring::GLOBAL_ROUTE})
+            for (RouteFactors &factors : model.factors(wiring))
+                if (const auto added = add_route_factors(checked, std::move(factors), wiring); !added)
+                    return added;
         for (ModelCorner &corner : model.corners)
             if (const auto added = add_corner(checked, std::move(corner)); !added)
                 return added;
@@ -284,13 +285,15 @@ namespace rcx
                 text += std::format("{}rcx_via {} -resistance {} -capacitance {}\n", indent, word(via.name), via.ohms, via.femtofarads);
         };
         add_rows(model, "    ");
-        for (const RouteFactors &factors : model.route_factors)
-        {
-            text += std::format("    rcx_route_factors {} -resistance {} -ground_capacitance {}", word(factors.name), factors.resistance, factors.ground_capacitance);
-            if (find(model.layers, factors.name))
-                text += std::format(" -coupling_capacitance {}", factors.coupling_capacitance);
-            text += "\n";
-        }
+        for (const Wiring wiring : {Wiring::TREE, Wiring::GLOBAL_ROUTE})
+            for (const RouteFactors &factors : model.factors(wiring))
+            {
+                text += std::format("    rcx_route_factors {}{} -resistance {} -ground_capacitance {}", word(factors.name), wiring == Wiring::TREE ? "" : " -global_routes",
+                                    factors.resistance, factors.ground_capacitance);
+                if (find(model.layers, factors.name))
+                    text += std::format(" -coupling_capacitance {}", factors.coupling_capacitance);
+                text += "\n";
+            }
         for (const ModelCorner &corner : model.corners)
         {
             text += std::format("    rcx_corner {} -resistance_scale {} -capacitance_scale {}", word(corner.name), corner.resistance_scale,

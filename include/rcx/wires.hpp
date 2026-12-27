@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <expected>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -29,6 +30,9 @@ namespace rcx
         /// tells apart: the LEF's is all to ground.
         double ground_farads = 0.0;
         double coupling_farads = 0.0;
+        /// @brief How much more a wire has to ground for each micron that it's
+        /// wider, per micron of length. 0 with a model, which doesn't say.
+        double area_farads = 0.0;
         /// @brief In place of those two, from a model that says what they are by
         /// the metal around a wire. See NearbyMetal.
         std::optional<CapacitanceTable> table = std::nullopt;
@@ -66,6 +70,11 @@ namespace rcx
         std::vector<std::vector<std::string>> via_cuts;
         /// @brief From the bottom; never empty.
         std::vector<LayerPair> pairs;
+        /// @brief The layers in no pair that global routes have wires on, rising.
+        std::vector<std::uint32_t> route_layers = {};
+
+        /// @brief Whether wires go on a layer.
+        bool has_wires(std::uint32_t layer) const;
 
         /// @brief The pair for a branch of `length` dbu.
         const LayerPair &pair_for(std::int64_t length) const;
@@ -74,10 +83,12 @@ namespace rcx
     };
 
     /// @brief Reads them, with R and C from the model if there is one, times its
-    /// route factors: options.model_corner says which corner. An error names the layer and
-    /// what it lacks.
+    /// route factors for `wiring`: options.model_corner says which corner.
+    /// `route_layers` are those that global routes have wires on, whether or not
+    /// the options choose them too. An error names the layer and what it lacks.
     std::expected<Wires, std::string> read_wires(const le::Root &root, le::TechnologyId technology, const Options &options,
-                                                 const std::optional<Model> &model);
+                                                 const std::optional<Model> &model, Wiring wiring = Wiring::TREE,
+                                                 std::span<const le::LayerId> route_layers = {});
 
     /// @brief Which of a model's corners an estimate at the RcCorner of that
     /// name uses: Options::model_corner.

@@ -82,14 +82,20 @@ namespace rcx
         }
 
         // The headings in a model's notes, whose lines after them are indented.
-        constexpr std::string_view kFitted = "Route factors, from finished designs:", kChecked = "Kept out of the fits, for checking:";
-
-        // Puts the designs in the place of any from an earlier fit.
-        void take_note(std::vector<std::string> &notes, const std::vector<FinishedDesign> &designs)
+        struct Headings
         {
+            std::string_view fitted, checked;
+        };
+        constexpr Headings kTree{"Route factors, from finished designs:", "Kept out of the fits, for checking:"},
+            kGlobalRoute{"Route factors for global routes, from finished designs:", "Kept out of the fits for global routes, for checking:"};
+
+        // Puts the designs in the place of any from an earlier fit for this wiring.
+        void take_note(std::vector<std::string> &notes, const std::vector<FinishedDesign> &designs, Wiring wiring)
+        {
+            const Headings &headings = wiring == Wiring::TREE ? kTree : kGlobalRoute;
             for (auto at = notes.begin(); at != notes.end();)
             {
-                if (*at != kFitted && *at != kChecked)
+                if (*at != headings.fitted && *at != headings.checked)
                 {
                     ++at;
                     continue;
@@ -108,8 +114,8 @@ namespace rcx
             {
                 if (!std::ranges::contains(designs, fitted, &FinishedDesign::fitted))
                     continue;
-                notes.emplace_back(fitted ? kFitted : kChecked);
-                std::set<std::string> programs;
+                notes.emplace_back(fitted ? headings.fitted : headings.checked);
+                std::set<std::string> programs, routers;
                 for (const FinishedDesign &design : designs)
                 {
                     if (design.fitted != fitted)
@@ -119,9 +125,13 @@ namespace rcx
                                                            : std::format("  {:<{}}  {:<{}}  {}  sha256 {}", design.nets.design, widest_name, source.path, widest_path,
                                                                          source.changed, source.sum));
                     programs.insert(design.nets.programs.begin(), design.nets.programs.end());
+                    routers.insert(design.nets.routers.begin(), design.nets.routers.end());
                 }
                 for (const std::string &program : programs)
                     notes.push_back("  Extractor, as these files name it: " + program);
+                routers.erase(""); // which didn't give its name
+                for (const std::string &router : routers)
+                    notes.push_back("  Global routes made by " + router);
                 if (fitted && !designs.front().nets.options.empty())
                     notes.push_back("  For estimates with " + designs.front().nets.options);
             }
@@ -235,12 +245,22 @@ namespace rcx
                         return std::unexpected(std::format("{} was written with {}, and {} with {}: factors are for one choice of layers", first.path,
                                                            shown(first.nets.options), path, shown(nets->options)));
                     }
-                    if (nets->layers != first.nets.layers || nets->vias != first.nets.vias || nets->wire_layers != first.nets.wire_layers ||
-                        nets->track_um != first.nets.track_um)
+                    if (nets->from_routes != first.nets.from_routes)
+                        return std::unexpected(std::format("{} was written with global routes, and {} without: each has factors of its own", nets->from_routes ? path : first.path,
+                                                           nets->from_routes ? first.path : path));
+                    // Which layers a router used is up to the design.
+                    if (nets->layers != first.nets.layers || nets->vias != first.nets.vias || nets->track_layer != first.nets.track_layer ||
+                        nets->track_um != first.nets.track_um || (!nets->from_routes && nets->wire_layers != first.nets.wire_layers))
                         return std::unexpected(std::format("{} and {} are for different technologies: their layers aren't the same", first.path, path));
                 }
                 made.designs.push_back({.path = path, .nets = std::move(*nets), .fitted = each == &fit});
             }
+
+        std::set<std::uint32_t> wire_layers;
+        for (const FinishedDesign &design : made.designs)
+            wire_layers.insert(design.nets.wire_layers.begin(), design.nets.wire_layers.end());
+        for (FinishedDesign &design : made.designs)
+            design.nets.wire_layers.assign(wire_layers.begin(), wire_layers.end());
 
         std::vector<const RoutedNets *> fitted;
         for (const FinishedDesign &design : made.designs)
@@ -257,7 +277,8 @@ namespace rcx
             for (const RoutedNet &net : design->nets)
                 for (const auto &[part, rc] : net.parts)
                     used[part] = true;
-        model.route_factors.clear();
+        made.wiring = first.from_routes ? Wiring::GLOBAL_ROUTE : Wiring::TREE;
+        model.factors(made.wiring).clear();
         for (std::size_t part = 0; part < used.size(); ++part)
         {
             if (!used[part])
@@ -270,11 +291,11 @@ namespace rcx
                     continue;
                 RouteFactors factors = made.factors[part];
                 factors.name = name;
-                if (const auto added = add_route_factors(model, factors); !added)
+                if (const auto added = add_route_factors(model, factors, made.wiring); !added)
                     return std::unexpected(added.error());
             }
         }
-        take_note(model.notes, made.designs);
+        take_note(model.notes, made.designs, made.wiring);
         made.model = std::move(model);
         return made;
     }

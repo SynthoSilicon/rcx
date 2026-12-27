@@ -127,7 +127,9 @@ project yet: `le init --layout-engine-path <a Layout Engine checkout>`
   (`1`/`0`, any case; another literal or operator is an error), or stand
   alone: `{.flag}` means `== true`, `{!.flag}` the opposite. Through a
   list, `.pins.flag` holds if any pin's does, so `!.pins.flag` means no
-  pin's does. `get_properties` prints them as `1`/`0`.
+  pin's does. `get_properties` returns them as `true`/`false`, and so do
+  commands that return a bool: in a script test `if {$x}` or
+  `$x == true`, not `$x == 1`. C++ sees `PropertyValue::Type::BOOL`.
 - **Unset optional fields** read as `{}` in `get_properties`, not 0,
   and in `-filter` equal only `{}` (`.load == {}`; `!=` a value matches
   them, `<`/`>` never do). In C++ their `PropertyValue` is
@@ -145,6 +147,10 @@ project yet: `le init --layout-engine-path <a Layout Engine checkout>`
   that aren't known, and leaves `cc_other` unset. Core reads and writes SPEF too: Tcl
   `read_spef`/`write_spef`, C++ `view.read_spef(path, {.corner = "cworst"})`
   and `view.write_spef(path, corner)`.
+  Global routes live in the core `GlobalRoute` class (Layout Engine's
+  `docs/GLOBAL_ROUTES.md`), which global routers write and RC estimators
+  read: build one with `<le/global_route.hpp>`'s `le::ext::GlobalRouteBuilder`
+  (`add_wire`, `add_via`, then `create(view, ...)` or `data(...)`).
 - **Compile options.** Every target compiles with `-Werror=return-type`.
   The core library (`CORE_SOURCES`) must not depend on Tcl or the GUI.
 - **Tests** are written with the code they cover, not after, and
@@ -171,7 +177,8 @@ write one from.
 - **Parallelism:** oneTBB through `LINK le::tbb`, never your own threads, so
   `set_max_concurrency` caps your loops too.
 - **Database classes** ("Database classes"): `schema = "schema_ext.py"` in
-  `[contents]`, defining `VERSION` and `extend(schema)`. Every field
+  `[contents]`, defining `VERSION` and `extend(schema)`. Layout Engine's
+  `docs/SCHEMA.md` lists the field types and options. Every field
   `create_<type>` takes needs an `example` that differs from its default, or
   the build fails. For imported or computed data use `persistent=False` and
   `undoable=False`; `registry.add_create_check`/`add_update_check`/
@@ -213,6 +220,9 @@ write one from.
   are on each `Net` segment; for a Route, use `le::routing_rule` and
   `le::routing_shield_nets`. A wire's width is `le::wire_width`, which
   follows the rule: never keep it.
+- **Routed wires** ("Shape operations"): store a route's horizontal and
+  vertical paths and its vias as Wires, not Shapes: `le::shape_to_wire`, then
+  `create_wire`, or `set_wire_shape` to change one.
 - **GUI** ("GUI", "Modes", "Your own icons"): `GUI_SOURCES` define
   `void le_ext_rcx_register_gui(le::ext::GuiRegistry &registry)`:
   `add_window`, `add_menu_item`, `add_toolbar_button`, `add_key_binding`,
@@ -235,9 +245,13 @@ write one from.
 - **Settings** ("GUI": settings): `registry.add_settings`, versioned; `load`
   migrates older ones.
 - **Reacting to changes** ("Being told when the database changes"):
-  `registry.add_mutation_listener`, called after every change with no lock
-  held. With `event.replay` (undo or redo) update only your own state; don't
-  edit.
+  `registry.add_mutation_listener`, called with no lock held after a change:
+  once for a whole typed line, or sooner if an extension's command or
+  `ctx.read()`/`write()` follows an edit in it, so what your listener keeps
+  is up to date in every view you open. Never open a view inside
+  `with_data<T>()` if the listener uses that `T`: it deadlocks. With
+  `event.replay` (undo, redo or a rollback) update only your own state;
+  don't edit.
 - **Selection, the view, files and reports** ("Selection, the design view,
   rulers and files"): members of the views, `le::ReportTable` included.
 - **Resources:** data files listed in `resources` install under
@@ -268,19 +282,21 @@ rcx writes RC estimates of placed designs as the core's `NetParasitics`.
 `docs/ESTIMATES.md`, `docs/MODEL_FILES.md`, `docs/TEST_LAYOUTS.md` and
 `docs/ROUTE_FACTORS.md` say how, for users.
 
-- **Files:** `steiner` (a tree over points), `model` (a process's R and C, kept
+- **Files:** `steiner` (a tree over points), `topology` (where a net's wires go: on
+  a tree, or a global route with the pins joined to it), `model` (a process's R and C, kept
   by name for the session), `capacitance_table` (a layer's C by the metal around
   a wire, and its averages), `wires` (R and C from the LEF or a model, and the
   layer pairs), `nearby_metal` (the grid of what is around the wires),
-  `network` (one net's RC from its terminals),
+  `network` (one net's RC from its topology), `global_routes` (which net each of
+  the Layout's `GlobalRoute`s is for, and what it says),
   `placed_pins` (where pins are), `estimate` (which nets to do, comparing with
   what's there, writing), `test_layout` (wires in known surroundings, to extract
   for a model's values), `read_test_layout` (that model, from the SPEF),
   `source_file` (the date, checksum and program of a file), `routed_nets` (a
   finished design's extracted nets beside the parts of their estimates),
   `route_factors` (the fit to those), `error_report` (the figures).
-  `net_parts.hpp` is what `estimate` gives `routed_nets`. `steiner`, `wires`,
-  `network` and `route_factors` know nothing of sessions.
+  `net_parts.hpp` is what `estimate` gives `routed_nets`. `steiner`,
+  `topology`, `wires`, `network` and `route_factors` know nothing of sessions.
 - **No mutation listener.** An edit a listener makes isn't reported to other
   extensions' listeners, so a timer wouldn't hear of it. `update()` reads the
   change log and the connectivity's changes instead.
@@ -289,6 +305,11 @@ rcx writes RC estimates of placed designs as the core's `NetParasitics`.
   handle a change to each. When you save something new, add a test to
   `tests/unit/update_test.cpp` that changes only that and checks
   `Chip::update()`, which compares with an estimate that has nothing saved.
+- **Global routes** belong to whoever wrote them: rcx reads them, checks each with
+  `le::edit::check_global_route`, and never changes one. One that can't be used is
+  an error, never a tree in its place. `route_topology()` moves its wires to
+  their pins: as drawn, through the middles of grid cells, estimates were worse
+  than a tree's.
 - **A model's values** reach an estimate only through `Wires`, which every run
   reads again and compares, so a changed model needs no other rule.
 - **What `error_report` returns leaves the place where a process's data has to

@@ -6,8 +6,10 @@ RC estimates for [Layout Engine](https://github.com/SynthoSilicon/layout_engine)
 from where a design's cells are placed, before it is routed. For every signal
 net it makes a short wire tree over the net's pins, puts each branch on a pair
 of routing layers, and works out resistances and capacitances from the LEF's
-layer and via values, or from a model of the process. The results are Layout Engine's `net_parasitics`
-objects, which a timer such as `sta` reads as it reads SPEF.
+layer and via values, or from a model of the process. If a global router has put
+its routes in the layout, it uses those in place of the trees. The results are
+Layout Engine's `net_parasitics` objects, which a timer such as `sta` reads as it
+reads SPEF.
 
 ```tcl
 read_lef -library cells tech_and_cells.lef

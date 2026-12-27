@@ -511,12 +511,21 @@ TEST(Model, RefusesWrongRouteFactors)
     ok(add_route_factors(model, {.name = "V1", .resistance = 2.0}));
     EXPECT_EQ(route_factors_of(model, "V1").resistance, 2.0);
     EXPECT_EQ(route_factors_of(model, "V2"), (RouteFactors{.name = "V2"}));
+    // Those for global routes are apart.
+    EXPECT_EQ(route_factors_of(model, "V1", Wiring::GLOBAL_ROUTE), (RouteFactors{.name = "V1"}));
+    ok(add_route_factors(model, {.name = "V1", .resistance = 3.0}, Wiring::GLOBAL_ROUTE));
+    expect_error(add_route_factors(model, {.name = "V1"}, Wiring::GLOBAL_ROUTE), "has route factors for V1, for global routes, already");
+    EXPECT_EQ(route_factors_of(model, "V1").resistance, 2.0);
+    EXPECT_EQ(route_factors_of(model, "V1", Wiring::GLOBAL_ROUTE).resistance, 3.0);
     // A model with a wrong one isn't kept.
     Chip chip;
     ok(set_model(chip.ctx, model));
     EXPECT_EQ(ok(get_model(chip.ctx, "m")), model);
+    Model other = model;
     model.route_factors.push_back({.name = "M2", .resistance = -1.0});
     expect_error(set_model(chip.ctx, model), "its resistance factor must be");
+    other.global_route_factors.push_back({.name = "M2", .ground_capacitance = -1.0});
+    expect_error(set_model(chip.ctx, other), "its ground capacitance factor must be");
 }
 
 TEST(Model, ItsChecksumIsOfItsValuesAtACorner)
@@ -526,7 +535,7 @@ TEST(Model, ItsChecksumIsOfItsValuesAtACorner)
     Model other = model;
     other.name = "x";
     other.notes = {"from a file"};
-    other.route_factors = {{.name = "M1", .resistance = 2.0}};
+    other.route_factors = other.global_route_factors = {{.name = "M1", .resistance = 2.0}};
     other.corners[1].resistance_scale = 3.0;
     EXPECT_EQ(checksum(other, "typ"), sum);
     EXPECT_NE(checksum(other, "max"), checksum(model, "max"));
@@ -652,12 +661,14 @@ TEST(Model, WritesWhatMakesItAgain)
     model.corners[1].layers[0].ohms = 0.5;
     ok(add_route_factors(model, {.name = "M{1", .resistance = 1.0 / 3.0, .ground_capacitance = 0.0, .coupling_capacitance = 1.25}));
     ok(add_route_factors(model, {.name = "V;1", .resistance = 1.5}));
+    ok(add_route_factors(model, {.name = "V;1", .resistance = 1.25}, Wiring::GLOBAL_ROUTE));
     EXPECT_EQ(to_tcl(model), R"(rcx_model odd\ name\$\[x\] {
     rcx_units -length um -resistance ohm -capacitance fF
     rcx_layer M\{1 -width 0.30000000000000004 -resistance 0.3333333333333333 -ground_capacitance 0.12345678901234568 -coupling_capacitance 0.1
     rcx_via V\;1 -resistance 1e-09 -capacitance 0
     rcx_route_factors M\{1 -resistance 0.3333333333333333 -ground_capacitance 0 -coupling_capacitance 1.25
     rcx_route_factors V\;1 -resistance 1.5 -ground_capacitance 1
+    rcx_route_factors V\;1 -global_routes -resistance 1.25 -ground_capacitance 1
     rcx_corner a\ b -resistance_scale 1 -capacitance_scale 1
     rcx_corner own -resistance_scale 1.1 -capacitance_scale 1 {
         rcx_layer M\{1 -width 0.30000000000000004 -resistance 0.5 -ground_capacitance 0.12345678901234568 -coupling_capacitance 0.1

@@ -19,6 +19,9 @@ namespace rcx
     /// ever changes or deletes those (unless Options::replace).
     inline constexpr const char *kSource = "rcx";
 
+    /// @brief In tracks of the lowest layer that the options put wires on.
+    inline constexpr double kFarTracks = 100.0;
+
     /// @brief What a run did. The counts are of the nets it looked at: every
     /// one for estimate(), the changed ones for update().
     struct Report
@@ -43,12 +46,26 @@ namespace rcx
         /// @brief Pins whose cell has no shape for them, put at the middle of
         /// the cell, and top ports with no place, put on the net's first pin.
         std::size_t shapeless_pins = 0, unplaced_ports = 0;
+        /// @brief Nets of rcx's networks whose wires come from a global route, and,
+        /// if there are any global routes, those that have a tree since they have
+        /// none.
+        std::size_t routed = 0, unrouted = 0;
+        /// @brief Pins and ports more than kFarTracks from their net's global route,
+        /// which may be from before their cells were moved.
+        std::size_t far_pins = 0;
+        /// @brief The model has route factors for trees, and none for global routes, if
+        /// every net was looked at.
+        bool no_global_route_factors = false;
+        /// @brief Global routes in the Layouts of placed blocks, which aren't used, if
+        /// every net was looked at.
+        std::size_t block_routes = 0;
         /// @brief Length of the wires of the nets with a network of rcx's.
         double wire_um = 0.0;
     };
 
     /// @brief Estimates every net of `design` (invalid: the current Layout's,
-    /// or the only one's), as one undo step. Networks that are already right
+    /// or the only one's), as one undo step: from its global route if the Layout has
+    /// one for it, and else from a tree over its pins. Networks that are already right
     /// are left alone, so a timer only sees the nets that changed.
     std::expected<Report, std::string> estimate(le::ext::ExtensionContext &ctx, const Options &options, le::DesignId design = {});
 

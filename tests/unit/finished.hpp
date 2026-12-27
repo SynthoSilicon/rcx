@@ -19,7 +19,7 @@ namespace rcx::test
     // Of the parts, M1 and what is above M4 aren't used.
     inline RoutedNets made_up(unsigned seed, std::size_t count, const Model &model, const std::string &design)
     {
-        RoutedNets nets{.design = design, .model_sum = checksum(model, {}), .track_um = 0.2, .wire_layers = {1, 2, 3}};
+        RoutedNets nets{.design = design, .model_sum = checksum(model, {}), .track_um = 0.2, .track_layer = 1, .wire_layers = {1, 2, 3}};
         for (const ModelLayer &layer : model.layers)
             nets.layers.push_back(layer.name);
         for (const ModelVia &via : model.vias)
@@ -48,6 +48,17 @@ namespace rcx::test
     {
         for (RoutedNet &net : nets.nets)
             net.extracted = estimated(net, factors);
+    }
+
+    // Made up as if from global routes, which one net in five of the design has none
+    // of.
+    inline RoutedNets made_up_from_routes(unsigned seed, std::size_t count, const Model &model, const std::string &design)
+    {
+        RoutedNets nets = made_up(seed, count, model, design);
+        nets.from_routes = true;
+        nets.routers = {"router"};
+        nets.unrouted = count / 4;
+        return nets;
     }
 
     // The factors of 1 of every part, to change some of.

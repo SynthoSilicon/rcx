@@ -432,7 +432,9 @@ foreach {pattern factors} {
     "rcx_route_factors M3: -resistance takes a number, got \"x\"" {rcx_route_factors M3 -resistance x}
     "rcx_route_factors M3: its resistance factor must be *" {rcx_route_factors M3 -resistance 0}
     "rcx_route_factors M3: unknown option -x" {rcx_route_factors M3 -x 0}
-    "rcx_route_factors M3: the model has route factors for M3 already" {rcx_route_factors M3; rcx_route_factors M3}
+    "rcx_route_factors M3: the model has route factors for M3 already" {rcx_route_factors M3; rcx_route_factors M3 -global_routes; rcx_route_factors M3}
+    "rcx_route_factors M3: the model has route factors for M3, for global routes, already" {rcx_route_factors M3 -global_routes; rcx_route_factors M3 -resistance 2 -global_routes}
+    "rcx_route_factors M3: -resistance takes a number, got \"-global_routes\"" {rcx_route_factors M3 -resistance -global_routes}
     "rcx_route_factors V1: a via has no coupling capacitance*" {rcx_route_factors V1 -coupling_capacitance 2}
     "rcx_corner c: line 1 of the block: rcx_route_factors M3: comes in the model's block*" {rcx_corner c {rcx_route_factors M3}}
 } {
@@ -451,6 +453,42 @@ expect_near "R with factors" [total .res_ohms n1 own] [expr {1.5 * 2 * 11 + 2 * 
 expect_near "ground with factors" [total .cap_farads n1 own] [expr {1e-3 * (0.5 * 0.1 * 11 + 4 * 0.01)}]
 expect_near "coupling with factors" [total .cc_farads n1 own] [expr {1e-3 * 3 * 0.05 * 11}]
 rcx_report_layers -model made
+
+# Global routes. n1's goes 5 um on M1, 2 up on M2, 6 on M3 and 2 down to u2/A on
+# M2 again: 15 um and four vias.
+proc expect_message {what pattern} {
+    if {![string match $pattern [rcx_last_messages_cmd]]} {
+        error "$what: expected a message matching \"$pattern\", got \"[rcx_last_messages_cmd]\""
+    }
+}
+set route [create_global_route -layout [get_layouts -of design:tiny] -net net:n1 -source my_router -layers {layer:M1 layer:M2 layer:M3} \
+    -wire_layer {0 1 2 1} -wire_x1 {1.5 6.5 6.5 12.5} -wire_y1 {1 1 3 3} -wire_x2 {6.5 6.5 12.5 12.5} -wire_y2 {1 3 3 1} \
+    -via_x {6.5 6.5 12.5} -via_y {1 3 3} -via_from {0 1 1} -via_to {1 2 2}]
+expect "a net's global route is made" [rcx_update] 1
+expect_message "its report" "rcx: *rcx: 1 net(s) with their global route's wires, and 3 that have none with a tree\n*rcx: model made has no route factors for global routes: 1 is used for them\n*"
+expect_near "R of a global route" [total .res_ohms n1 own] [expr {2 * 15 + 4 * 5}]
+expect_near "ground of a global route" [total .cap_farads n1 own] [expr {1e-3 * (0.1 * 15 + 4 * 0.01)}]
+make_factors {rcx_route_factors M3 -resistance 1.5; rcx_route_factors layer:M3 -global_routes -resistance 2 -coupling_capacitance 3; rcx_route_factors V1 -resistance 3 -global_routes}
+rcx_update
+expect "no message about factors" [string match "*has no route factors*" [rcx_last_messages_cmd]] 0
+expect_near "R with their factors" [total .res_ohms n1 own] [expr {2 * (9 + 2 * 6) + 5 * (2 + 2 * 3)}]
+expect_near "coupling with their factors" [total .cc_farads n1 own] [expr {1e-3 * 0.05 * (9 + 3 * 6)}]
+rcx_write_model made $path
+source $path
+file delete $path
+expect "the same model" [rcx_update] 0
+update_global_route $route -wire_width {0.2 0.1 0.1 0.1}
+expect "a width" [rcx_update] 1
+expect_near "R of a wider wire" [total .res_ohms n1 own] [expr {2 * (2.5 + 4 + 2 * 6) + 5 * (2 + 2 * 3)}]
+expect "ignored" [rcx_estimate -rc_corner own -model made -ignore_global_routes] rc_corner:own
+expect_near "R of a tree" [total .res_ohms n1 own] [expr {1.5 * 2 * 11 + 4 * 5}]
+update_global_route $route -via_from {0 0 1}
+expect "still ignored" [rcx_update] 0
+update_global_route $route -via_x {6.5 7.5 12.5}
+expect_error "a broken route" "rcx_estimate: the global route of net n1 can't be used: *" {rcx_estimate -rc_corner own -model made}
+delete_global_route $route
+make_factors {}
+rcx_estimate -rc_corner own -model made
 
 # Fitted to a finished design. This one's SPEF is its estimate without factors,
 # with more R and less C. An estimate's coupling isn't to any net that is known,
@@ -487,6 +525,18 @@ expect "no factors yet" [rcx_update] 0
 expect "the model" [rcx_fit_route_factors made -designs $folder/tiny.nets -check $folder/again.nets -report $folder/report.txt] made
 expect "every net" [rcx_update] 4
 expect "R is fitted" [expr {abs([total .res_ohms n1 own] / $ohms - 1.3) < 0.02}] 1
+# And to one with global routes, whose factors are apart.
+set route [create_global_route -layout [get_layouts -of design:tiny] -net net:n1 -source my_router -layers {layer:M3} \
+    -wire_layer 0 -wire_x1 1.5 -wire_y1 1 -wire_x2 12.5 -wire_y2 1]
+rcx_write_routed_nets $folder/global.nets -model made -rc_corner typ
+expect_message "the file" "rcx: design tiny: 1 net with a global route and an extractor's R and C, from 1 file\nrcx: 3 nets left out: no global route\n"
+rcx_write_routed_nets $folder/trees.nets -ignore_global_routes -model made -rc_corner typ
+expect "as without any" [text_of $folder/trees.nets] [text_of $folder/tiny.nets]
+expect_error "both" "rcx_fit_route_factors: $folder/global.nets was written with global routes, and $folder/tiny.nets without*" {rcx_fit_route_factors made -designs [list $folder/tiny.nets $folder/global.nets]}
+rcx_fit_route_factors made -designs $folder/global.nets
+expect_message "the factors" "rcx: route factors of model made for global routes\n*rcx error report: estimates from global routes\n*"
+delete_global_route $route
+expect "those for trees are as they were" [rcx_update] 0
 expect "ground is fitted" [expr {abs([total .cap_farads n1 own] / $ground - 0.8) < 0.02}] 1
 set text [written made $path]
 foreach pattern [list "# Route factors, from finished designs:\n#   tiny  $folder/tiny.spef  *sha256 *\n# Kept out of the fits, for checking:\n#   tiny  *\n\nrcx_model made *" \

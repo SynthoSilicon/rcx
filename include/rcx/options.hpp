@@ -43,6 +43,8 @@ namespace rcx
         /// each layer's straps, in place of the layout's own special wiring on
         /// that layer.
         std::vector<PowerLayer> power_layers;
+        /// @brief Give every net a tree, as if the Layout had no global routes.
+        bool ignore_global_routes = false;
         /// @brief Replace networks that something else made (such as SPEF),
         /// which are left alone otherwise.
         bool replace = false;

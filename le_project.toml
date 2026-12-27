@@ -8,7 +8,7 @@ name = "rcx"
 github = "SynthoSilicon/layout_engine"
 # Unreleased features (NetParasitics, connectivity changes) are on main but
 # not yet in a release: pinned by commit.
-rev = "e74ffd0616652b73e335e3bb916852cfda1f39f6"
+rev = "75f0f3463e664c1f64e993c7de8e0d7aaa8f3fc2"
 allow_unsigned = true
 
 [build]
